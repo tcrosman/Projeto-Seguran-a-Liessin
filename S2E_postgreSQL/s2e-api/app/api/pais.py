@@ -489,12 +489,20 @@ def register_parent_routes(app):
                 return redirect("/pais/dashboard")
 
             expirar_saidas_nao_liberadas(conn)
+            # N11: em guarda compartilhada, o acompanhante escolhido por um
+            # responsável não é exibido ao outro. Só aparece nas saídas
+            # originadas de uma solicitação feita pelo próprio responsável;
+            # nas demais (inclusive criadas pela escola) fica oculto.
             historico = conn.execute(
-                """SELECT data_saida, horario, tipo_saida, acompanhante, status
-                   FROM saidas
-                   WHERE aluno = %s
-                   ORDER BY data_saida DESC, horario DESC""",
-                (aluno_id,)
+                """SELECT s.data_saida, s.horario, s.tipo_saida,
+                          CASE WHEN ss.responsavel_id = %s THEN s.acompanhante
+                               ELSE NULL END AS acompanhante,
+                          s.status
+                   FROM saidas s
+                   LEFT JOIN solicitacoes_saida ss ON ss.id = s.solicitacao_id
+                   WHERE s.aluno = %s
+                   ORDER BY s.data_saida DESC, s.horario DESC""",
+                (session['pai_id'], aluno_id)
             ).fetchall()
 
         return render_template("pais/historico_filho.html", aluno=aluno, historico=historico)

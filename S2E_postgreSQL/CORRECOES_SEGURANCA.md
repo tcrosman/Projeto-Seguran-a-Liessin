@@ -6,10 +6,11 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **45 testes passam** (29 originais + 16 novos), sem
+- **Estado dos testes:** **52 testes passam** (29 originais + 23 novos), sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
-- **Achados corrigidos:** 10 de 18 (N1, N2, N4-senha, N6, N7, N8, N10, N14, N15, N16).
+- **Achados corrigidos:** 13 de 18 (N1, N2, N4-senha, N6, N7, N8, N9, N10, N11,
+  N12, N14, N15, N16).
 - **Arquivo de testes novo:** `s2e-api/tests/test_achados_seguranca.py`.
 
 > Os 18 achados foram numerados N1–N18 na revisão do código. Este README cobre o
@@ -139,6 +140,30 @@ no campo usuário — que podia conter a senha.
 `INSERT`/`SELECT` em `auditoria` (sem `UPDATE`/`DELETE`) e da rotação/externalização
 dos logs em arquivo.
 
+### N9 — Importação de planilha corrompia e duplicava dados *(gravidade: média)*
+
+**Problema:** `pd.read_excel(arquivo)` lido sem tipagem: célula vazia virava o
+texto `'nan'` (responsáveis/horários) e uma turma numérica virava `'5.0'`.
+Reimportar a mesma planilha **duplicava** todos os alunos. Fotos eram associadas
+por nome, então homônimos recebiam a mesma foto (a foto da criança errada). No
+cadastro individual, a série não era validada.
+
+**Correção:**
+- Leitura como texto e sem NaN: `pd.read_excel(..., dtype=str, keep_default_na=False)`.
+- **Chave de deduplicação** (nome+série+turma): a reimportação não duplica, e
+  linhas repetidas dentro do próprio arquivo são ignoradas; a tela informa quantos
+  foram ignorados.
+- Foto **não atribuída** quando o nome aparece mais de uma vez na planilha (evita
+  foto trocada entre homônimos).
+- Cadastro individual passa a validar a série com `normalizar_serie`.
+
+**Arquivos:** `app/api/web.py`.
+**Testes:** `test_n9_importacao_nao_grava_nan_nem_turma_flutuante`,
+`test_n9_reimportacao_nao_duplica`, `test_n9_foto_nao_vai_para_homonimo`,
+`test_n9_cadastro_individual_recusa_serie_invalida`.
+**Observação:** a planilha não traz ID escolar; por isso a chave é nome+série+turma.
+Quando o modo `sql` (diretório escolar) estiver ativo, o ID oficial deve ser a chave.
+
 ### N10 — Solicitações `aguardando` vencidas nunca expiravam *(gravidade: média)*
 
 **Problema:** a aprovação recusava datas passadas, mas a solicitação ficava
@@ -150,6 +175,39 @@ vencida.
 
 **Arquivos:** `app/core/database.py`, `maintenance.py`.
 **Teste:** `test_n10_solicitacao_aguardando_vencida_expira`.
+
+### N11 — Um responsável via o acompanhante escolhido pelo outro *(gravidade: média — privacidade/guarda)*
+
+**Problema:** no histórico do filho (`/pais/historico/<id>`), todas as saídas
+mostravam o acompanhante, inclusive o definido pelo **outro** responsável. Em
+guarda disputada, isso expunha com quem a criança saiu.
+
+**Correção (padrão conservador):** o acompanhante só aparece nas saídas originadas
+de uma **solicitação feita pelo próprio responsável**; nas demais (inclusive as
+criadas pela escola) fica oculto. Implementado por `LEFT JOIN` na solicitação com
+`CASE WHEN ss.responsavel_id = <pai logado>`.
+
+**Arquivos:** `app/api/pais.py`.
+**Teste:** `test_n11_responsavel_nao_ve_acompanhante_do_outro`.
+**Observação:** este é o padrão mais restritivo. A escola pode decidir liberar mais
+(ex.: ambos os responsáveis veem tudo) — a regra fica num único ponto, fácil de
+ajustar.
+
+### N12 — Perfil Básico acessava os documentos anexados *(gravidade: baixa→média)*
+
+**Problema:** a rota `/uploads/<arquivo>` liberava qualquer arquivo (inclusive
+atestados em `documents/`) a qualquer sessão de equipe que não fosse porteiro —
+ou seja, o perfil **Básico** baixava documentos sem necessidade (need-to-know).
+
+**Correção:** o Básico passa a receber **403** em `documents/`. Os documentos
+ficam restritos ao Avançado e à portaria do dia (regra do porteiro, inalterada).
+As fotos seguem liberadas ao Básico para o fluxo de saída.
+
+**Arquivos:** `app/api/web.py`.
+**Testes:** `test_n12_basico_nao_acessa_documentos`,
+`test_n12_avancado_ainda_acessa_documentos`.
+**Observação:** se a escola decidir que o Básico precisa de documentos, basta
+afrouxar essa checagem — mas o padrão agora é o mínimo necessário.
 
 ### N14 — Arquivo órfão quando a saída era recusada *(gravidade: baixa)*
 
@@ -192,9 +250,10 @@ maiúsculas; `Caso` e `caso` podiam coexistir e o login casava com as duas.
 | Achado | Gravidade | O que é | Por que ainda não foi feito |
 | --- | --- | --- | --- |
 | **N4 (2FA da equipe)** | alta | Admin e Básico entram só com senha; os pais já têm 2FA | Mexe no fluxo crítico de login (sessão temporária, nova tela, armazenamento de token). Merece uma leva isolada e bem testada. |
-| **N9** | média | Importação de planilha grava `'nan'` em células vazias e **duplica** alunos ao reimportar | Correção contida (`dtype=str`, chave de deduplicação), mas precisa decidir a regra de deduplicação com a escola. |
-| **N11** | média | Um responsável vê o acompanhante escolhido pelo outro responsável | Depende de decisão da escola sobre o que cada responsável pode ver (relevante em guarda disputada). |
-| **N12** | baixa→média | Perfil Básico acessa documentos anexados | Depende de decisão da escola sobre se o Básico deve ver documentos. |
+
+> **N9, N11 e N12 foram corrigidos** nesta leva — ver "O que mudou". Para N11 e N12
+> foi aplicado o padrão mais restritivo; a escola pode afrouxar depois, num único
+> ponto do código.
 
 ### Depende de infraestrutura (itens I/J do plano)
 

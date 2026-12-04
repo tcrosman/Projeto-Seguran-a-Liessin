@@ -610,7 +610,10 @@ def register_routes(app):
                     if not arquivo.filename.lower().endswith('.xlsx') or arquivo.stream.read(4) != b'PK\x03\x04':
                         raise ValueError('formato de planilha inválido')
                     arquivo.stream.seek(0)
-                    df = pd.read_excel(arquivo)
+                    # N9: lê tudo como texto e sem converter vazios em NaN. Caso
+                    # contrário, célula vazia vira o texto "nan" e uma turma
+                    # numérica (5) vira "5.0".
+                    df = pd.read_excel(arquivo, dtype=str, keep_default_na=False)
                     df.columns = df.columns.str.lower().str.strip()
                     
                     erros = []
@@ -658,17 +661,45 @@ def register_routes(app):
                         
                         upload_folder = app.config.get('UPLOAD_FOLDER', 'storage')
                         from app.core.normalize import normalizar_nome_para_foto
-                        
+                        from collections import Counter
+
+                        # N9: nomes repetidos na planilha tornam a associação da foto
+                        # ambígua (um aluno poderia receber a foto de outro homônimo).
+                        # Quando o nome aparece mais de uma vez, a foto não é atribuída.
+                        freq_nome_foto = Counter(
+                            normalizar_nome_para_foto(r[0]) for r in rows
+                        )
+
                         with get_db() as conn:
                             alunos_inseridos = 0
+                            ignorados = 0
+                            fotos_ambiguas = 0
+                            vistos = set()
                             for row in rows:
+                                nome_aluno, turma_aluno, serie_aluno = row[0], row[1], row[2]
+                                # N9: chave de deduplicação (nome+série+turma). Evita
+                                # duplicar todos os alunos ao reimportar a mesma planilha
+                                # e ignora linhas repetidas dentro do próprio arquivo.
+                                chave = (nome_aluno.strip().lower(), serie_aluno, turma_aluno)
+                                if chave in vistos:
+                                    ignorados += 1
+                                    continue
+                                vistos.add(chave)
+                                ja_existe = conn.execute(
+                                    "SELECT 1 FROM alunos WHERE lower(nome)=lower(%s) AND serie=%s AND turma=%s",
+                                    (nome_aluno, serie_aluno, turma_aluno)
+                                ).fetchone()
+                                if ja_existe:
+                                    ignorados += 1
+                                    continue
                                 aluno_id = conn.execute("""
                                     INSERT INTO alunos (nome, turma, serie, saida_seg, saida_ter, saida_qua, saida_qui, saida_sex, responsaveis)
                                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
                                 """, row).fetchone()['id']
-                                nome_aluno = row[0]
                                 nome_normalizado = normalizar_nome_para_foto(nome_aluno)
-                                if nome_normalizado in foto_map:
+                                if nome_normalizado in foto_map and freq_nome_foto[nome_normalizado] > 1:
+                                    fotos_ambiguas += 1
+                                elif nome_normalizado in foto_map:
                                     foto_bytes, foto_ext = foto_map[nome_normalizado]
                                     filename = f"{aluno_id}_{secrets.token_hex(8)}.{foto_ext}"
                                     os.makedirs(os.path.join(upload_folder, 'photos'), exist_ok=True)
@@ -677,9 +708,15 @@ def register_routes(app):
                                     foto_path = os.path.join('photos', filename)
                                     conn.execute("UPDATE alunos SET foto_path = %s WHERE id = %s", (foto_path, aluno_id))
                                 alunos_inseridos += 1
-                        
-                        log_operacao(session.get('username'), "IMPORTOU EXCEL", f"{alunos_inseridos} alunos")
-                        flash(f"{alunos_inseridos} alunos importados!", "success")
+
+                        log_operacao(session.get('username'), "IMPORTOU EXCEL",
+                                     f"{alunos_inseridos} alunos, {ignorados} ignorados")
+                        msg = f"{alunos_inseridos} alunos importados!"
+                        if ignorados:
+                            msg += f" {ignorados} já cadastrados (ou repetidos) foram ignorados."
+                        if fotos_ambiguas:
+                            msg += f" {fotos_ambiguas} foto(s) não atribuída(s) por nomes repetidos."
+                        flash(msg, "success")
                         return redirect("/cadastro_aluno")
                         
                 except Exception:
@@ -689,11 +726,12 @@ def register_routes(app):
                 # Cadastro individual
                 nome = request.form.get("nome", "").strip()
                 turma = request.form.get("turma", "").strip()
-                serie = request.form.get("serie", "").strip()
+                serie_raw = request.form.get("serie", "").strip()
+                serie = normalizar_serie(serie_raw)   # N9: valida/normaliza a série
                 responsaveis = request.form.get("responsaveis", "").strip()
-                
+
                 if not nome or not turma or not serie:
-                    mensagem_erro = "Preencher nome, turma e série é obrigatório!"
+                    mensagem_erro = "Preencher nome, turma e uma série válida é obrigatório!"
                 else:
                     # Buscar horários padrão
                     with get_db() as conn:
@@ -892,6 +930,12 @@ def register_routes(app):
                 else:
                     permitido = None
             if not permitido:
+                return "Acesso negado", 403
+        elif staff_role == 'basico':
+            # N12: o perfil Básico (need-to-know) não acessa os documentos
+            # anexados (atestados etc.); eles ficam restritos ao Avançado e à
+            # portaria do dia. As fotos seguem liberadas para o fluxo de saída.
+            if normalized.startswith('documents/'):
                 return "Acesso negado", 403
 
         upload_folder = app.config.get('UPLOAD_FOLDER', 'storage')

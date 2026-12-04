@@ -75,6 +75,16 @@ class AchadosDbTests(unittest.TestCase):
                 reset_tokens, reset_tokens_pais, auth_attempts, logs_alunos,
                 responsaveis, usuarios, alunos RESTART IDENTITY CASCADE""")
         self.hash = generate_password_hash(STRONG, method='pbkdf2:sha256')
+        # Isola o diretório de uploads entre testes (fotos/documentos criados por
+        # um teste não devem vazar para outro, já que o tmp é da classe).
+        for sub in ('photos', 'documents'):
+            d = os.path.join(self.tmp.name, sub)
+            if os.path.isdir(d):
+                for f in os.listdir(d):
+                    try:
+                        os.remove(os.path.join(d, f))
+                    except OSError:
+                        pass
 
     # ----- helpers -----
     def mk_admin(self):
@@ -353,6 +363,149 @@ class AchadosDbTests(unittest.TestCase):
             cl.post('/', data={'csrf_token': self.csrf(cl, '/'), 'u': segredo, 's': 'x'})
         registrado = ' '.join(str(a) for call in spy.call_args_list for a in call.args)
         self.assertNotIn(segredo, registrado)   # o texto digitado não vai para o log
+
+    # ----- N9 -----
+    def _xlsx(self, registros):
+        import io
+        import pandas as pd
+        buf = io.BytesIO()
+        pd.DataFrame(registros).to_excel(buf, index=False)
+        buf.seek(0)
+        return buf
+
+    def _png(self):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new('RGB', (8, 8), (10, 120, 200)).save(buf, format='PNG')
+        buf.seek(0)
+        return buf
+
+    def _importar(self, admin, registros, fotos=None):
+        data = {'csrf_token': self.csrf(admin, '/cadastro_massa'),
+                'arquivo_excel': (self._xlsx(registros), 'alunos.xlsx')}
+        if fotos:
+            data['fotos'] = fotos
+        return admin.post('/cadastro_massa', data=data, content_type='multipart/form-data')
+
+    def test_n9_importacao_nao_grava_nan_nem_turma_flutuante(self):
+        admin = self.login(self.mk_admin())
+        # Uma célula vazia (responsaveis) e a coluna turma com um vazio -> no código
+        # original a célula vazia vira "nan" e a turma numérica vira "5.0".
+        self._importar(admin, [
+            {'nome': 'Ana Lima', 'turma': 5, 'serie': '1º ano EF', 'responsaveis': None},
+            {'nome': 'Bia Souza', 'turma': None, 'serie': '1º ano EF', 'responsaveis': 'Mãe'},
+        ])
+        with self.get_db() as c:
+            ana = c.execute("SELECT turma, responsaveis FROM alunos WHERE nome='Ana Lima'").fetchone()
+        self.assertIsNotNone(ana)
+        self.assertEqual(ana['turma'], '5')                        # não "5.0"
+        self.assertEqual((ana['responsaveis'] or ''), '')          # não "nan"
+
+    def test_n9_reimportacao_nao_duplica(self):
+        admin = self.login(self.mk_admin())
+        reg = [{'nome': 'Bruno Sá', 'turma': 'A', 'serie': '1º ano EF', 'responsaveis': 'Mãe'}]
+        self._importar(admin, reg)
+        self._importar(admin, reg)   # mesma planilha de novo
+        with self.get_db() as c:
+            n = c.execute("SELECT COUNT(*) n FROM alunos WHERE nome='Bruno Sá'").fetchone()['n']
+        self.assertEqual(n, 1)       # reimportar não duplica
+
+    def test_n9_foto_nao_vai_para_homonimo(self):
+        admin = self.login(self.mk_admin())
+        reg = [
+            {'nome': 'João Silva', 'turma': 'A', 'serie': '1º ano EF', 'responsaveis': ''},
+            {'nome': 'João Silva', 'turma': 'B', 'serie': '1º ano EF', 'responsaveis': ''},
+        ]
+        self._importar(admin, reg, fotos=(self._png(), 'João Silva.png'))
+        with self.get_db() as c:
+            rows = c.execute("SELECT foto_path FROM alunos WHERE nome='João Silva'").fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r['foto_path'] is None for r in rows))  # foto ambígua não é atribuída
+
+    def test_n9_cadastro_individual_recusa_serie_invalida(self):
+        admin = self.login(self.mk_admin())
+        admin.post('/cadastro_massa', data={
+            'csrf_token': self.csrf(admin, '/cadastro_massa'),
+            'nome': 'Caio Melo', 'turma': 'A', 'serie': 'serie inexistente',
+            'responsaveis': 'Pai'})
+        with self.get_db() as c:
+            n = c.execute("SELECT COUNT(*) n FROM alunos WHERE nome='Caio Melo'").fetchone()['n']
+        self.assertEqual(n, 0)   # série inválida não cadastra
+
+    # ----- N11 -----
+    def _parent_client(self, pid, email):
+        os.environ['SCHOOL_DEMO_EMAILS'] = email
+        cl = self.app.test_client()
+        with cl.session_transaction() as s:
+            s['pai_id'] = pid
+            s['pai_email'] = email
+            s['auth_version'] = 0
+        return cl
+
+    def _saida_de_solicitacao(self, pid, sid, acomp):
+        from app.core.clock import school_now
+        day = (school_now() + timedelta(days=1)).strftime('%Y-%m-%d')
+        with self.get_db() as c:
+            req = c.execute("""INSERT INTO solicitacoes_saida
+                (responsavel_id,aluno_id,data_solicitada,horario_solicitado,motivo,tipo_saida,acompanhante,status)
+                VALUES (%s,%s,%s,'12:00','Consulta','acompanhado',%s,'aprovado') RETURNING id""",
+                (pid, sid, day, acomp)).fetchone()['id']
+            c.execute("""INSERT INTO saidas
+                (aluno,data_saida,horario,motivo,responsavel_escola,tipo_saida,acompanhante,status,solicitacao_id)
+                VALUES (%s,%s,'12:00','Consulta','portaria','acompanhado',%s,'concluida',%s)""",
+                (sid, day, acomp, req))
+        return req
+
+    def test_n11_responsavel_nao_ve_acompanhante_do_outro(self):
+        sid = self.mk_student()
+        pa = self.mk_parent('paia@x.test'); pb = self.mk_parent('paib@x.test')
+        self.link(pa, sid); self.link(pb, sid)
+        self._saida_de_solicitacao(pa, sid, 'TIO DO PAI A')
+        # Pai B (mesmo aluno) NÃO deve ver o acompanhante escolhido pelo pai A
+        cb = self._parent_client(pb, 'paib@x.test')
+        body_b = cb.get(f'/pais/historico/{sid}').get_data(as_text=True)
+        self.assertNotIn('TIO DO PAI A', body_b)
+        # Pai A, que solicitou, continua vendo o próprio acompanhante
+        ca = self._parent_client(pa, 'paia@x.test')
+        body_a = ca.get(f'/pais/historico/{sid}').get_data(as_text=True)
+        self.assertIn('TIO DO PAI A', body_a)
+
+    # ----- N12 -----
+    def mk_basico(self):
+        u = f'basico_{secrets.token_hex(3)}'
+        with self.get_db() as c:
+            c.execute("INSERT INTO usuarios (username,password,role,email) VALUES (%s,%s,'basico',%s)",
+                      (u, self.hash, f'{u}@x.test'))
+        return u
+
+    def _saida_com_documento(self):
+        from app.core.clock import school_now
+        sid = self.mk_student()
+        rel = 'documents/atestado_teste.pdf'
+        docs = os.path.join(self.tmp.name, 'documents')
+        os.makedirs(docs, exist_ok=True)
+        with open(os.path.join(docs, 'atestado_teste.pdf'), 'wb') as f:
+            f.write(b'%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n')
+        day = school_now().strftime('%Y-%m-%d')
+        with self.get_db() as c:
+            c.execute("""INSERT INTO saidas
+                (aluno,data_saida,horario,motivo,responsavel_escola,tipo_saida,status,documento_path)
+                VALUES (%s,%s,'12:00','Atestado','portaria','sozinho','pendente',%s)""",
+                (sid, day, rel))
+        return rel
+
+    def test_n12_basico_nao_acessa_documentos(self):
+        rel = self._saida_com_documento()
+        basico = self.login(self.mk_basico())
+        resp = basico.get(f'/uploads/{rel}')
+        self.assertEqual(resp.status_code, 403)   # Básico não baixa atestados
+
+    def test_n12_avancado_ainda_acessa_documentos(self):
+        rel = self._saida_com_documento()
+        admin = self.login(self.mk_admin())
+        resp = admin.get(f'/uploads/{rel}')
+        self.assertEqual(resp.status_code, 200)   # Avançado mantém o acesso
 
 
 if __name__ == '__main__':
