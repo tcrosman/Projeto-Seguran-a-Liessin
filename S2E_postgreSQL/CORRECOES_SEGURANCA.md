@@ -1,0 +1,232 @@
+# SecureEdu — Correções de segurança (em progresso)
+
+Documento de acompanhamento das correções de segurança feitas sobre o código da
+branch `codex/director-demo`, commit base **`5726ad8`**. **Trabalho em progresso:
+nada aqui foi implantado em produção.**
+
+- **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
+  descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
+- **Estado dos testes:** **45 testes passam** (29 originais + 16 novos), sem
+  regressões. Para cada achado corrigido, foi verificado que o teste novo
+  **falha no código original** e passa após a correção.
+- **Achados corrigidos:** 10 de 18 (N1, N2, N4-senha, N6, N7, N8, N10, N14, N15, N16).
+- **Arquivo de testes novo:** `s2e-api/tests/test_achados_seguranca.py`.
+
+> Os 18 achados foram numerados N1–N18 na revisão do código. Este README cobre o
+> que já foi corrigido e o que falta. A descrição completa de cada achado, com a
+> magnitude medida em demonstração, está no relatório de revisão à parte.
+
+---
+
+## Como rodar os testes
+
+Requer um PostgreSQL local descartável (banco `secureedu_test`).
+
+```bash
+# na pasta s2e-api/
+export APP_ENV=test
+export SECUREEDU_TEST_DATABASE_URL="postgresql://<usuario>@127.0.0.1:5432/secureedu_test"
+python -m pytest tests/ -q
+```
+
+Sem essas variáveis, os testes que precisam de banco são **pulados** (não falham).
+
+---
+
+## O que mudou (corrigido)
+
+### N1 — Aprovação/edição não reconferiam vínculo nem bloqueio *(gravidade: alta)*
+
+**Problema:** a escola podia revogar o vínculo de um responsável com o aluno, ou
+bloquear a conta dele, e mesmo assim uma solicitação antiga dele continuava sendo
+aprovada — gerando ordem de saída para a portaria em nome de quem a escola já tinha
+desvinculado/bloqueado. O responsável também conseguia editar solicitações de um
+filho já desvinculado.
+
+**Correção:**
+- `web.py` (aprovação): a consulta agora exige, na mesma query, que o vínculo
+  responsável↔aluno exista **e** que a conta esteja `aprovado`.
+- `pais.py` (edição pelo pai): exige o vínculo atual na consulta inicial e no
+  re-check transacional (`FOR UPDATE`).
+- `web.py` (bloqueio de responsável): ao bloquear, as solicitações `aguardando` são
+  marcadas como `cancelado` e as saídas `pendente` dele como `nao_realizada`
+  (defesa em profundidade).
+
+**Arquivos:** `app/api/web.py`, `app/api/pais.py`.
+**Testes:** `test_n1_nao_aprova_solicitacao_de_conta_bloqueada`,
+`test_n1_nao_aprova_apos_vinculo_revogado`, `test_n1_bloquear_cancela_pendencias`.
+
+### N2 — Fila de aprovação escondia pendências *(gravidade: alta)*
+
+**Problema:** `/admin/solicitacoes` trazia `ORDER BY criado_em DESC LIMIT 100` e só
+depois separava pendentes do histórico. Com mais de 100 registros recentes, um
+pedido pendente mais antigo sumia da tela e nunca era analisado.
+
+**Correção:** duas consultas separadas — **todas** as pendentes (sem limite, mais
+antigas primeiro) e o histórico paginado à parte.
+
+**Arquivos:** `app/api/web.py`.
+**Teste:** `test_n2_pendencia_antiga_aparece_apesar_do_limite`.
+
+### N4 (parte) — Política de senha fraca *(gravidade: alta)*
+
+**Problema:** a política exigia só 8 caracteres e composição simples; senhas
+previsíveis como `Senha@123456`, `Password1!`, `Liessin2024!` passavam.
+
+**Correção:** mínimo **12 caracteres**, exige minúscula, e recusa senhas
+previsíveis (lista local: `senha`, `password`, nomes da escola/sistema, sequências).
+Checagem 100% local, sem consulta externa.
+
+**Arquivos:** `app/schemas/user_schema.py`.
+**Testes:** `test_rejeita_senhas_fracas_e_previsiveis`, `test_aceita_senha_forte`.
+**Falta a outra metade do N4 — ver "O que falta" (2FA da equipe).**
+
+### N6 — Edição de saída sem validação, trava, sincronia ou auditoria *(gravidade: média)*
+
+**Problema:** a edição aceitava `tipo_saida` inválido e horário impossível, não
+travava a linha (podia alterar uma saída que a portaria tinha acabado de liberar),
+deixava a saída divergente da solicitação do pai e não gerava auditoria.
+
+**Correção:** valida os dados (como no registro), **trava a linha** (`FOR UPDATE`) e
+só altera se ainda estiver `pendente`, **sincroniza** a solicitação vinculada e
+**registra auditoria** (`log_aluno`, com valores antigos e novos).
+
+**Arquivos:** `app/api/web.py`.
+**Testes:** `test_n6_edicao_rejeita_dados_invalidos`,
+`test_n6_edicao_sincroniza_solicitacao_e_audita`.
+
+### N7 — Limite de tentativas burlável + flood de cadastro *(gravidade: média→alta)*
+
+**Problema:** o login checava o bloqueio e só registrava a falha **depois** da
+verificação de senha; com requisições concorrentes, dezenas passavam antes de o
+bloqueio ser gravado (demonstrado: **20/20** tentativas processadas, limite nominal
+5). O cadastro de pais não tinha limite e disparava um e-mail aos administradores
+por cadastro.
+
+**Correção:**
+- Novo `register_attempt` (`rate_limit.py`): conta a tentativa e decide o bloqueio
+  **na mesma operação atômica** (UPSERT com trava de linha), chamado **antes** da
+  verificação de senha/código. Aplicado ao login da equipe, login dos pais e 2FA.
+  Fecha o bypass por concorrência (passou a ≤5 por janela).
+- Notificação de novos cadastros aos administradores: **limitada a 1 por 15 min** e
+  sem dados pessoais.
+
+**Arquivos:** `app/core/rate_limit.py`, `app/api/web.py`, `app/api/pais.py`.
+**Testes:** `test_n7_login_concorrente_respeita_o_limite`,
+`test_n7_cadastro_nao_inunda_administradores`.
+**Observação:** o limite por **IP real** (em vez de por conta) depende do `ProxyFix`
+(item J / infraestrutura). O que foi feito agora é por conta e funciona atrás do
+proxy; a correção não depende do ProxyFix.
+
+### N8 — Auditoria incompleta e usuário digitado indo para o log *(gravidade: média)*
+
+**Problema:** a função `log_aluno` não era chamada em lugar nenhum; não havia
+registro de criação/exclusão de usuário, aprovação/bloqueio de responsável nem
+aprovação/rejeição de solicitação. E o login falho gravava no log o texto digitado
+no campo usuário — que podia conter a senha.
+
+**Correção:**
+- Nova tabela `auditoria` (append-only) e função `registrar_evento`, acionada em:
+  criar/excluir usuário, aprovar/bloquear responsável, aprovar/rejeitar solicitação
+  e alterar horários. A edição de aluno/saída já audita via `log_aluno` (N6).
+- O login falho **não grava mais o texto digitado** no campo usuário.
+
+**Arquivos:** `app/core/database.py` (tabela), `app/core/audit_logger.py`
+(`registrar_evento`), `app/api/web.py` (chamadas + login).
+**Testes:** `test_n8_acoes_admin_geram_auditoria`,
+`test_n8_login_falho_nao_registra_usuario_digitado`.
+**Observação (infraestrutura):** o ganho pleno depende de o usuário do banco ter só
+`INSERT`/`SELECT` em `auditoria` (sem `UPDATE`/`DELETE`) e da rotação/externalização
+dos logs em arquivo.
+
+### N10 — Solicitações `aguardando` vencidas nunca expiravam *(gravidade: média)*
+
+**Problema:** a aprovação recusava datas passadas, mas a solicitação ficava
+`aguardando` para sempre, entupindo a fila.
+
+**Correção:** nova função `expirar_solicitacoes_pendentes` (chamada no
+`maintenance.py`) marca como `expirada` as solicitações `aguardando` com data
+vencida.
+
+**Arquivos:** `app/core/database.py`, `maintenance.py`.
+**Teste:** `test_n10_solicitacao_aguardando_vencida_expira`.
+
+### N14 — Arquivo órfão quando a saída era recusada *(gravidade: baixa)*
+
+**Problema:** o documento anexado era salvo no disco **antes** da checagem de
+duplicidade; se a saída fosse recusada, o arquivo ficava órfão.
+
+**Correção:** o arquivo só é salvo **depois** de passar na checagem de duplicidade.
+
+**Arquivos:** `app/api/web.py`.
+**Teste:** `test_n14_sem_arquivo_orfao_quando_recusada`.
+
+### N15 — Contagem de "saídas de hoje" usava data UTC *(gravidade: baixa)*
+
+**Problema:** `/configuracoes` usava `datetime.now()` (UTC no servidor), errando a
+contagem perto da virada do dia no horário de Brasília.
+
+**Correção:** passou a usar `school_now()` (horário da escola).
+
+**Arquivos:** `app/api/web.py`.
+**Teste:** `test_n15_configuracoes_usa_relogio_da_escola`.
+
+### N16 — Nomes de usuário/e-mail ambíguos por maiúsculas *(gravidade: baixa)*
+
+**Problema:** `username` era único distinguindo maiúsculas, mas o login ignorava
+maiúsculas; `Caso` e `caso` podiam coexistir e o login casava com as duas.
+
+**Correção:** a migração cria índices únicos em `lower(username)` e `lower(email)`
+(usuários) e `lower(email)` (responsáveis), **só quando não há colisão prévia**
+(para não travar a inicialização; dados devem ser saneados antes).
+
+**Arquivos:** `app/core/database.py`.
+**Teste:** `test_n16_username_case_insensitive_unico`.
+
+---
+
+## O que falta
+
+### Correções de código (próximas levas)
+
+| Achado | Gravidade | O que é | Por que ainda não foi feito |
+| --- | --- | --- | --- |
+| **N4 (2FA da equipe)** | alta | Admin e Básico entram só com senha; os pais já têm 2FA | Mexe no fluxo crítico de login (sessão temporária, nova tela, armazenamento de token). Merece uma leva isolada e bem testada. |
+| **N9** | média | Importação de planilha grava `'nan'` em células vazias e **duplica** alunos ao reimportar | Correção contida (`dtype=str`, chave de deduplicação), mas precisa decidir a regra de deduplicação com a escola. |
+| **N11** | média | Um responsável vê o acompanhante escolhido pelo outro responsável | Depende de decisão da escola sobre o que cada responsável pode ver (relevante em guarda disputada). |
+| **N12** | baixa→média | Perfil Básico acessa documentos anexados | Depende de decisão da escola sobre se o Básico deve ver documentos. |
+
+### Depende de infraestrutura (itens I/J do plano)
+
+| Achado | O que é | Dependência |
+| --- | --- | --- |
+| **N3** | No modo `sql`, o banco escolar é consultado a cada requisição do pai (inclusive cada foto) | Cache/janela de reconfirmação; só pesa quando o modo `sql` for ativado. |
+| **N5** | Logout não invalida a sessão (cookie continua válido até expirar) | Sessões no servidor ou `auth_version` no logout. |
+| **N13** | Uma conexão nova ao banco por consulta (sem pool) | Pool de conexões (PgBouncer ou `ThreadedConnectionPool`). |
+| **N17** | `run.py` da raiz sobe em `0.0.0.0` fora do modo debug | Remover o arquivo ou fixar `127.0.0.1` + configuração de deploy. |
+| **ProxyFix (J)** | Atrás do Nginx todo IP vira 127.0.0.1; limite por IP não funciona | `ProxyFix` + confiar no proxy; habilita o limite por IP do N7. |
+
+### Complementos de infraestrutura dos itens já corrigidos
+
+- **N8:** garantir no banco que o usuário da aplicação tenha só `INSERT`/`SELECT` em
+  `auditoria`; rotação e externalização dos logs em arquivo.
+- **N7:** limite por IP real (depende do ProxyFix).
+
+### Decisão da escola (não é bug de código)
+
+- **N18:** regras de segurança física da saída — série mínima para sair "sozinho"
+  (hoje aceito até para o Berçário), documento do acompanhante conferido na portaria,
+  e janela de tolerância de horário (hoje a liberação é aceita a qualquer hora do dia).
+  O código aplica as regras depois que a escola as definir.
+
+---
+
+## Observações
+
+- **Repositório público:** o repositório atual é público. Não inserir `.env`,
+  senhas, dados reais de alunos ou detalhes de infraestrutura aqui.
+- **Fim de linha:** o repositório usa `core.autocrlf`. Os arquivos são gravados com
+  LF; o git normaliza na gravação.
+- **Base de testes:** as senhas de teste fracas foram trocadas por senhas fortes nas
+  fixtures (`test_postgres_flow.py`), e o `test_security.py` passou a simular
+  `register_attempt` (o login não usa mais `is_limited`/`record_failure`).

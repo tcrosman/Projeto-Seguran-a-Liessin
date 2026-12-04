@@ -173,7 +173,7 @@ class SecurityTests(unittest.TestCase):
             with self.subTest(role=role):
                 self.client = self.app.test_client()
                 csrf = self.csrf()
-                with patch.object(web, 'is_limited', return_value=False), patch.object(web, 'clear_failures'):
+                with patch.object(web, 'register_attempt', return_value=False), patch.object(web, 'clear_failures'):
                     response = self.client.post('/', data={'csrf_token': csrf, 'u': role, 's': 'Senha@123456'})
                 self.assertEqual(response.status_code, 302)
                 with self.client.session_transaction() as state:
@@ -351,8 +351,7 @@ class SecurityTests(unittest.TestCase):
             yield parent_db
 
         with patch.object(pais, 'get_db', get_parent_db), \
-                patch.object(pais, 'is_limited', return_value=False), \
-                patch.object(pais, 'record_failure'), \
+                patch.object(pais, 'register_attempt', return_value=False), \
                 patch.object(pais, 'clear_failures'), \
                 patch.object(pais, 'refresh_parent', return_value=True), \
                 patch.object(pais, 'enviar_email', return_value=True) as mailer, \

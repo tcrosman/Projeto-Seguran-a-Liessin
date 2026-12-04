@@ -4,17 +4,30 @@ import re
 class UserSchema:
     """Schema para validação e serialização de usuários"""
 
+    # Tokens previsíveis recusados: palavras comuns, nomes da escola/sistema e
+    # sequências óbvias. Checagem local, sem nenhuma consulta externa.
+    _COMMON_SUBSTRINGS = (
+        'senha', 'password', 'passwd', 'secureedu', 'liessin', 'escola', 'colegio',
+        'admin', 'qwerty', 'master', 'login', 'aluno', 'portaria', 'diretor',
+        '123456', '12345678', '123123', '000000', '111111', 'abc123', 'iloveyou',
+    )
+
     @staticmethod
     def _check_password_strength(password: str) -> Optional[str]:
         """Retorna mensagem de erro se a senha não atende à política, ou None se válida."""
-        if len(password) < 8:
-            return 'Senha deve ter no mínimo 8 caracteres'
+        if len(password) < 12:
+            return 'Senha deve ter no mínimo 12 caracteres'
         if not re.search(r'[A-Z]', password):
             return 'Senha deve conter ao menos uma letra maiúscula'
+        if not re.search(r'[a-z]', password):
+            return 'Senha deve conter ao menos uma letra minúscula'
         if not re.search(r'[0-9]', password):
             return 'Senha deve conter ao menos um número'
         if not re.search(r'[!@#$%^&*()\-_=+\[\]{};:\'",.<>/?\\|`~]', password):
             return 'Senha deve conter ao menos um caractere especial (@, !, #, etc.)'
+        lowered = password.lower()
+        if any(bad in lowered for bad in UserSchema._COMMON_SUBSTRINGS):
+            return 'Senha muito previsível: evite palavras comuns, sequências e nomes da escola'
         return None
 
     @staticmethod

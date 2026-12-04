@@ -13,6 +13,17 @@ def log_operacao(usuario, acao, detalhes, ip=None):
     with open('logs/system.log', 'a', encoding='utf-8') as f:
         f.write(f"[{datetime.now()}]{ip_str} {safe(usuario)} - {safe(acao)}: {safe(detalhes)}\n")
 
+def registrar_evento(usuario, acao, detalhe=None, ip=None):
+    """N8: trilha de auditoria em banco (append-only) para ações administrativas."""
+    def safe(value):
+        return str(value or '').replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')[:500]
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO auditoria (usuario, acao, detalhe, ip) VALUES (%s, %s, %s, %s)",
+            (safe(usuario), safe(acao), safe(detalhe), safe(ip)),
+        )
+
+
 def log_aluno(aluno_id, usuario_id, acao, dados_antigos=None, dados_novos=None):
     """Registra auditoria de aluno no banco"""
     with get_db() as conn:

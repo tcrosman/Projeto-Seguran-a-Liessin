@@ -1,7 +1,7 @@
 from flask import render_template, request, redirect, session, flash
 from app.api.middleware import pai_required
 from app.core.database import get_db, expirar_saidas_nao_liberadas
-from app.core.rate_limit import is_limited, record_failure, clear_failures, login_identity
+from app.core.rate_limit import is_limited, record_failure, clear_failures, login_identity, register_attempt
 from app.core.tokens import digest_token
 from app.core.validators import validar_agendamento
 from app.core.clock import school_now
@@ -66,14 +66,18 @@ def register_parent_routes(app):
                     "SELECT email FROM usuarios WHERE role = 'admin' AND email IS NOT NULL AND email != ''"
                 ).fetchall()
 
-            for admin in admins:
+            # N7: no máximo uma notificação por janela, para um pico de cadastros não
+            # inundar os administradores; a notificação não inclui dados pessoais.
+            if admins and not register_attempt('admin_signup_notify', 'global',
+                                               maximum=1, window_minutes=15, block_minutes=15):
                 base_url = app.config['BASE_URL']
-                enviar_email(
-                    admin['email'],
-                    "Novo responsável aguardando aprovação — SecureEdu",
-                    f"""<p>O responsável <strong>{escape(nome)}</strong> ({escape(email)}) se cadastrou e aguarda aprovação.</p>
-                    <p><a href="{base_url}/admin/responsaveis">Revisar cadastros</a></p>"""
-                )
+                for admin in admins:
+                    enviar_email(
+                        admin['email'],
+                        "Novos responsáveis aguardando aprovação — SecureEdu",
+                        f"""<p>Há novos cadastros de responsáveis aguardando aprovação.</p>
+                        <p><a href="{base_url}/admin/responsaveis">Revisar cadastros</a></p>"""
+                    )
 
             return render_template("pais/cadastro.html", sucesso=True)
 
@@ -91,7 +95,8 @@ def register_parent_routes(app):
             email = request.form.get("email", "").strip().lower()
             senha = request.form.get("senha", "")
             limit_key = login_identity(ip, email)
-            if is_limited('parent_login', limit_key):
+            # N7: conta a tentativa e bloqueia de forma atômica (fecha o bypass por concorrência).
+            if register_attempt('parent_login', limit_key):
                 return render_template("pais/login.html", erro="Muitas tentativas. Tente novamente em 5 minutos.")
 
             with get_db() as conn:
@@ -100,9 +105,8 @@ def register_parent_routes(app):
                     (email,)
                 ).fetchone()
 
-            # Verifica credenciais locais
+            # Verifica credenciais locais (a tentativa já foi contabilizada acima)
             if not resp or not check_password_hash(resp['password_hash'], senha):
-                record_failure('parent_login', limit_key)
                 return render_template("pais/login.html", erro="Email ou senha incorretos.")
 
             if resp['status'] == 'pendente':
@@ -187,8 +191,16 @@ def register_parent_routes(app):
             codigo = request.form.get("codigo", "").strip()
             pai_id = session['pai_temp_id']
 
-            if is_limited('parent_2fa', pai_id):
-                return render_template("pais/verificar_2fa.html", erro="Muitas tentativas. Faça login novamente em alguns minutos.")
+            # N7: conta a tentativa de 2FA de forma atômica. Ao estourar o limite,
+            # invalida os códigos e exige novo login.
+            if register_attempt('parent_2fa', pai_id):
+                with get_db() as conn:
+                    conn.execute("DELETE FROM tokens_2fa WHERE responsavel_id = %s", (pai_id,))
+                session.pop('pai_temp_id', None)
+                session.pop('pai_temp_email', None)
+                session.pop('pai_temp_nome', None)
+                session.pop('pai_temp_auth_version', None)
+                return redirect("/pais/login")
 
             with get_db() as conn:
                 token_row = conn.execute(
@@ -197,13 +209,6 @@ def register_parent_routes(app):
                 ).fetchone()
 
                 if not token_row:
-                    record_failure('parent_2fa', pai_id)
-                    if is_limited('parent_2fa', pai_id):
-                        conn.execute("DELETE FROM tokens_2fa WHERE responsavel_id = %s", (pai_id,))
-                        session.pop('pai_temp_id', None)
-                        session.pop('pai_temp_email', None)
-                        session.pop('pai_temp_nome', None)
-                        return redirect("/pais/login")
                     return render_template("pais/verificar_2fa.html", erro="Código inválido. Verifique o email e tente novamente.")
 
                 expires = token_row['expires_at']
@@ -338,6 +343,8 @@ def register_parent_routes(app):
                           s.id AS saida_id, s.status AS saida_status
                    FROM solicitacoes_saida ss
                    JOIN alunos a ON a.id = ss.aluno_id
+                   JOIN vinculos_pais_alunos v
+                        ON v.aluno_id = ss.aluno_id AND v.responsavel_id = ss.responsavel_id
                    LEFT JOIN saidas s ON s.solicitacao_id = ss.id
                    WHERE ss.id = %s AND ss.responsavel_id = %s""",
                 (sol_id, session['pai_id'])
@@ -399,11 +406,16 @@ def register_parent_routes(app):
 
             with get_db() as conn:
                 current = conn.execute(
-                    "SELECT status FROM solicitacoes_saida WHERE id = %s AND responsavel_id = %s FOR UPDATE",
+                    """SELECT ss.status FROM solicitacoes_saida ss
+                       JOIN vinculos_pais_alunos v
+                            ON v.aluno_id = ss.aluno_id AND v.responsavel_id = ss.responsavel_id
+                       WHERE ss.id = %s AND ss.responsavel_id = %s
+                       FOR UPDATE OF ss""",
                     (sol_id, session['pai_id']),
                 ).fetchone()
                 if not current or current['status'] != sol['status']:
-                    flash("A solicitação mudou durante a edição. Reabra e confira o estado atual.", "error")
+                    # 'current' vazio também cobre vínculo revogado durante a edição.
+                    flash("A solicitação mudou durante a edição, ou o vínculo com o aluno foi removido.", "error")
                     return redirect("/pais/minhas_solicitacoes")
                 conn.execute("SELECT pg_advisory_xact_lock(%s)", (sol['aluno_id'],))
                 duplicate = conn.execute(

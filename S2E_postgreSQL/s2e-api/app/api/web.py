@@ -1,11 +1,11 @@
 from flask import Flask, render_template, request, redirect, session, flash, send_from_directory
 from app.api.middleware import login_required, admin_required, solicitacao_required, release_required, active_staff_role, active_parent_id
 from app.core.database import get_db, expirar_saidas_nao_liberadas
-from app.core.rate_limit import is_limited, record_failure, clear_failures, login_identity
+from app.core.rate_limit import is_limited, record_failure, clear_failures, login_identity, register_attempt
 from app.core.tokens import digest_token
 from app.core.validators import validar_agendamento
 from app.core.clock import school_now
-from app.core.audit_logger import log_operacao
+from app.core.audit_logger import log_operacao, log_aluno, registrar_evento
 from app.services.school_directory import SchoolDirectoryError
 from app.services.school_sync import refresh_parent
 from app.config import Config
@@ -40,7 +40,8 @@ def register_routes(app):
             username = request.form.get("u", "").strip()
             senha = request.form.get("s", "")
             limit_key = login_identity(ip, username)
-            if is_limited('staff_login', limit_key):
+            # N7: conta a tentativa e aplica o bloqueio de forma atômica (fecha o bypass por concorrência).
+            if register_attempt('staff_login', limit_key):
                 return render_template("auth/login.html", erro="Muitas tentativas de login. Tente novamente em 5 minutos.")
             with get_db() as conn:
                 user = conn.execute(
@@ -59,9 +60,8 @@ def register_routes(app):
                 session['auth_version'] = user['auth_version']
                 return redirect("/inicio")
             else:
-                record_failure('staff_login', limit_key)
-                tentativa_usuario = username
-                log_operacao(tentativa_usuario or "desconhecido", "LOGIN_FALHA", "senha incorreta ou usuário inexistente", ip=ip)
+                # N8: NÃO registra o texto digitado no campo usuário — ele pode conter a senha.
+                log_operacao("(login)", "LOGIN_FALHA", "credenciais inválidas", ip=ip)
                 return render_template("auth/login.html", erro="Usuário ou senha incorretos.", usuario=username)
 
         return render_template("auth/login.html")
@@ -363,22 +363,8 @@ def register_routes(app):
                     if not aluno_exists:
                         flash("Aluno não encontrado.", "error")
                         return redirect("/registrar_saida")
-                    documento_path = None
-                    doc = request.files.get('documento')
-                    if doc and doc.filename != '':
-                        from app.core.validators import validar_upload_documento
-                        valido, erro_upload = validar_upload_documento(doc)
-                        if valido:
-                            ext = doc.filename.rsplit('.', 1)[1].lower()
-                            filename = f"{secrets.token_hex(16)}.{ext}"
-                            upload_folder = app.config.get('UPLOAD_FOLDER', 'storage')
-                            os.makedirs(os.path.join(upload_folder, 'documents'), exist_ok=True)
-                            doc.save(os.path.join(upload_folder, 'documents', filename))
-                            documento_path = os.path.join('documents', filename)
-                        else:
-                            flash(erro_upload, "error")
-                            return redirect("/registrar_saida")
-
+                    # N14: só salva o arquivo DEPOIS de passar na checagem de duplicidade,
+                    # senão uma saída recusada deixa um documento órfão no disco.
                     pendente = conn.execute(
                         "SELECT COUNT(*) as total FROM saidas WHERE aluno = %s AND data_saida = %s AND status = 'pendente'",
                         (aluno_id, data_saida)
@@ -387,6 +373,22 @@ def register_routes(app):
                     if pendente > 0:
                         flash("Este aluno já tem uma saída pendente para hoje!", "error")
                     else:
+                        documento_path = None
+                        doc = request.files.get('documento')
+                        if doc and doc.filename != '':
+                            from app.core.validators import validar_upload_documento
+                            valido, erro_upload = validar_upload_documento(doc)
+                            if valido:
+                                ext = doc.filename.rsplit('.', 1)[1].lower()
+                                filename = f"{secrets.token_hex(16)}.{ext}"
+                                upload_folder = app.config.get('UPLOAD_FOLDER', 'storage')
+                                os.makedirs(os.path.join(upload_folder, 'documents'), exist_ok=True)
+                                doc.save(os.path.join(upload_folder, 'documents', filename))
+                                documento_path = os.path.join('documents', filename)
+                            else:
+                                flash(erro_upload, "error")
+                                return redirect("/registrar_saida")
+
                         conn.execute("""
                             INSERT INTO saidas (aluno, data_saida, horario, motivo, responsavel_escola, tipo_saida, acompanhante, documento_path, status)
                             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pendente')
@@ -471,18 +473,52 @@ def register_routes(app):
 
             if request.method == "POST":
                 horario = request.form.get("horario")
-                motivo = request.form.get("motivo")
-                responsavel_escola = request.form.get("responsavel_escola")
+                motivo = (request.form.get("motivo") or "").strip()
+                responsavel_escola = (request.form.get("responsavel_escola") or "").strip()
                 tipo_saida = request.form.get("tipo_saida")
                 acompanhante = request.form.get("acompanhante") if tipo_saida == 'acompanhado' else None
 
+                # N6: valida os dados como no registro de saída.
+                if (not motivo or not responsavel_escola
+                        or tipo_saida not in ('sozinho', 'acompanhado')
+                        or (tipo_saida == 'acompanhado' and not acompanhante)):
+                    flash("Dados da saída incompletos ou inválidos.", "error")
+                    return redirect(f"/editar_saida/{id_saida}")
+                erro_agenda = validar_agendamento(saida['data_saida'], horario)
+                if erro_agenda:
+                    flash(erro_agenda, "error")
+                    return redirect(f"/editar_saida/{id_saida}")
+
+                # N6: trava a linha e confirma que ainda está pendente, para não
+                # alterar uma saída que a portaria acabou de liberar (condição de corrida).
+                atual = conn.execute(
+                    "SELECT status, solicitacao_id, aluno, horario, motivo, tipo_saida, acompanhante "
+                    "FROM saidas WHERE id = %s FOR UPDATE", (id_saida,)
+                ).fetchone()
+                if not atual or atual['status'] != 'pendente':
+                    flash("Saída não encontrada ou já autorizada.", "error")
+                    return redirect("/saidas")
+
                 conn.execute("""
                     UPDATE saidas SET horario=%s, motivo=%s, responsavel_escola=%s, tipo_saida=%s, acompanhante=%s
-                    WHERE id=%s
+                    WHERE id=%s AND status='pendente'
                 """, (horario, motivo, responsavel_escola, tipo_saida, acompanhante, id_saida))
+                # Mantém a solicitação do responsável em sincronia, quando houver.
+                if atual['solicitacao_id']:
+                    conn.execute("""
+                        UPDATE solicitacoes_saida
+                        SET horario_solicitado=%s, motivo=%s, tipo_saida=%s, acompanhante=%s
+                        WHERE id=%s
+                    """, (horario, motivo, tipo_saida, acompanhante, atual['solicitacao_id']))
+                log_aluno(atual['aluno'], session.get('user_id'), 'EDITOU_SAIDA',
+                          dados_antigos={'horario': atual['horario'], 'motivo': atual['motivo'],
+                                         'tipo_saida': atual['tipo_saida'], 'acompanhante': atual['acompanhante']},
+                          dados_novos={'horario': horario, 'motivo': motivo,
+                                       'tipo_saida': tipo_saida, 'acompanhante': acompanhante})
+                log_operacao(session.get('username'), "EDITOU SAÍDA", f"ID Saída: {id_saida}", ip=request.remote_addr)
                 flash("Saída atualizada!", "success")
                 return redirect("/saidas")
-            
+
             return render_template("departures/edit_exits.html", saida=dict(saida))
     
     @app.route("/concluir_saida/<int:id_saida>", methods=["POST"])
@@ -707,7 +743,7 @@ def register_routes(app):
     @app.route("/configuracoes")
     @admin_required
     def configuracoes():
-        hoje = datetime.now().strftime("%Y-%m-%d")
+        hoje = school_now().strftime("%Y-%m-%d")
         with get_db() as conn:
             total_alunos = conn.execute("SELECT COUNT(*) as total FROM alunos").fetchone()['total']
             total_usuarios = conn.execute("SELECT COUNT(*) as total FROM usuarios").fetchone()['total']
@@ -742,6 +778,9 @@ def register_routes(app):
             else:
                 try:
                     repo.create(validated)
+                    registrar_evento(session.get('username'), 'CRIOU_USUARIO',
+                                     f"username={validated['username']} role={validated['role']}",
+                                     ip=request.remote_addr)
                     flash(f"Usuário {validated['username']} criado!", "success")
                 except Exception:
                     flash("Não foi possível criar o usuário. Confira os dados e tente novamente.", "error")
@@ -768,6 +807,7 @@ def register_routes(app):
                 return redirect("/novo")
         
         repo.delete(id_usuario)
+        registrar_evento(session.get('username'), 'EXCLUIU_USUARIO', f"id={id_usuario}", ip=request.remote_addr)
         flash("Usuário deletado!", "success")
         return redirect("/novo")
     
@@ -793,6 +833,7 @@ def register_routes(app):
                             saida_qui = EXCLUDED.saida_qui,
                             saida_sex = EXCLUDED.saida_sex
                     """, (serie, seg, ter, qua, qui, sex))
+            registrar_evento(session.get('username'), 'ALTEROU_HORARIOS', '', ip=request.remote_addr)
             flash("Horários salvos!", "success")
             return redirect("/configurar_horarios")
         
@@ -878,6 +919,7 @@ def register_routes(app):
             resp = conn.execute("SELECT nome, email FROM responsaveis WHERE id = %s", (resp_id,)).fetchone()
             if resp:
                 conn.execute("UPDATE responsaveis SET status = 'aprovado' WHERE id = %s", (resp_id,))
+                registrar_evento(session.get('username'), 'APROVOU_RESPONSAVEL', f"id={resp_id}", ip=request.remote_addr)
                 flash(f"Conta de {resp['nome']} aprovada.", "success")
         return redirect("/admin/responsaveis")
 
@@ -888,7 +930,21 @@ def register_routes(app):
             resp = conn.execute("SELECT nome FROM responsaveis WHERE id = %s", (resp_id,)).fetchone()
             if resp:
                 conn.execute("UPDATE responsaveis SET status = 'bloqueado' WHERE id = %s", (resp_id,))
-                flash(f"Conta de {resp['nome']} bloqueada.", "success")
+                # Cancela saídas pendentes e solicitações aguardando desse responsável,
+                # para a portaria não liberar em nome de quem a escola acabou de bloquear.
+                conn.execute("""
+                    UPDATE saidas SET status = 'nao_realizada'
+                    WHERE status = 'pendente' AND solicitacao_id IN (
+                        SELECT id FROM solicitacoes_saida WHERE responsavel_id = %s
+                    )
+                """, (resp_id,))
+                conn.execute(
+                    "UPDATE solicitacoes_saida SET status = 'cancelado' "
+                    "WHERE responsavel_id = %s AND status = 'aguardando'",
+                    (resp_id,),
+                )
+                registrar_evento(session.get('username'), 'BLOQUEOU_RESPONSAVEL', f"id={resp_id}", ip=request.remote_addr)
+                flash(f"Conta de {resp['nome']} bloqueada. Solicitações e saídas pendentes foram canceladas.", "success")
         return redirect("/admin/responsaveis")
 
     # ==================== ADMIN: SOLICITAÇÕES DE SAÍDA ====================
@@ -896,9 +952,7 @@ def register_routes(app):
     @app.route("/admin/solicitacoes")
     @solicitacao_required
     def admin_solicitacoes():
-        with get_db() as conn:
-            expirar_saidas_nao_liberadas(conn)
-            rows = conn.execute("""
+        _cols = """
                 SELECT ss.id, ss.data_solicitada, ss.horario_solicitado, ss.motivo, ss.status,
                        ss.tipo_saida, ss.acompanhante,
                        a.nome AS aluno_nome, a.turma, a.serie,
@@ -908,11 +962,17 @@ def register_routes(app):
                 JOIN alunos a ON a.id = ss.aluno_id
                 JOIN responsaveis r ON r.id = ss.responsavel_id
                 LEFT JOIN saidas s ON s.solicitacao_id = ss.id
-                ORDER BY ss.criado_em DESC
-                LIMIT 100
-            """).fetchall()
-        aguardando = [r for r in rows if r['status'] == 'aguardando']
-        historico  = [r for r in rows if r['status'] != 'aguardando']
+        """
+        with get_db() as conn:
+            expirar_saidas_nao_liberadas(conn)
+            # Todas as pendências aparecem (mais antigas primeiro): o limite do histórico
+            # não pode mais esconder uma solicitação aguardando que nunca foi analisada.
+            aguardando = conn.execute(
+                _cols + " WHERE ss.status = 'aguardando' ORDER BY ss.criado_em ASC"
+            ).fetchall()
+            historico = conn.execute(
+                _cols + " WHERE ss.status <> 'aguardando' ORDER BY ss.criado_em DESC LIMIT 200"
+            ).fetchall()
         return render_template("admin/solicitacoes.html", aguardando=aguardando, historico=historico)
 
     @app.route("/admin/solicitacoes/<int:sol_id>/aprovar", methods=["POST"])
@@ -926,12 +986,15 @@ def register_routes(app):
                 FROM solicitacoes_saida ss
                 JOIN responsaveis r ON r.id = ss.responsavel_id
                 JOIN alunos a ON a.id = ss.aluno_id
-                WHERE ss.id = %s AND ss.status = 'aguardando'
+                JOIN vinculos_pais_alunos v
+                     ON v.responsavel_id = ss.responsavel_id AND v.aluno_id = ss.aluno_id
+                WHERE ss.id = %s AND ss.status = 'aguardando' AND r.status = 'aprovado'
                 FOR UPDATE OF ss
             """, (sol_id,)).fetchone()
 
             if not sol:
-                flash("Solicitação não encontrada ou já revisada.", "error")
+                # Não aprova se o vínculo foi revogado ou a conta do responsável não está mais ativa.
+                flash("Solicitação não encontrada, já revisada, ou o vínculo do responsável foi revogado.", "error")
                 return redirect("/admin/solicitacoes")
 
             if validar_agendamento(sol['data_solicitada'], sol['horario_solicitado']):
@@ -965,6 +1028,8 @@ def register_routes(app):
                 sol['acompanhante'] or sol['responsavel_nome'],
                 sol_id,
             ))
+            registrar_evento(session.get('username'), 'APROVOU_SOLICITACAO',
+                             f"solicitacao={sol_id} aluno={sol['aluno_id']}", ip=request.remote_addr)
 
         flash(f"Saída de {sol['aluno_nome']} aprovada e registrada.", "success")
         return redirect("/admin/solicitacoes")
@@ -990,6 +1055,7 @@ def register_routes(app):
                 "UPDATE solicitacoes_saida SET status = 'rejeitado', revisado_por = %s, revisado_em = NOW() WHERE id = %s AND status = 'aguardando'",
                 (session['user_id'], sol_id)
             )
+            registrar_evento(session.get('username'), 'REJEITOU_SOLICITACAO', f"solicitacao={sol_id}", ip=request.remote_addr)
 
         flash(f"Solicitação rejeitada.", "success")
         return redirect("/admin/solicitacoes")

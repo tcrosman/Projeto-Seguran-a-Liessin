@@ -54,7 +54,7 @@ class PostgresFlowTests(unittest.TestCase):
         self.staff_ids = []
         self.parent_id = None
         self.student_id = None
-        self.staff_password = 'Senha@123456'
+        self.staff_password = 'Kp9wzLmq2vd!X'
         with self.get_db() as conn:
             for role, username in self.staff_names.items():
                 row = conn.execute("""
@@ -108,6 +108,10 @@ class PostgresFlowTests(unittest.TestCase):
             """, (self.parent_email, generate_password_hash(
                 self.staff_password, method='pbkdf2:sha256',
             ))).fetchone()['id']
+            conn.execute(
+                'INSERT INTO vinculos_pais_alunos (responsavel_id, aluno_id) VALUES (%s, %s)',
+                (self.parent_id, self.student_id),
+            )
             request_id = conn.execute("""
                 INSERT INTO solicitacoes_saida
                     (responsavel_id, aluno_id, data_solicitada, horario_solicitado,
@@ -312,7 +316,7 @@ class PostgresFlowTests(unittest.TestCase):
         self.assertNotEqual(stored, raw_token)
         csrf = self.csrf(client, f'/resetar_senha/{raw_token}')
         response = client.post(f'/resetar_senha/{raw_token}', data={
-            'csrf_token': csrf, 'senha': 'NovaSenha@123456', 'confirma': 'NovaSenha@123456',
+            'csrf_token': csrf, 'senha': 'Zr4xQpm7Lv2#W', 'confirma': 'Zr4xQpm7Lv2#W',
         })
         self.assertEqual(response.location, '/?resetado=1')
         self.assertEqual(client.get('/configuracoes').location, '/')

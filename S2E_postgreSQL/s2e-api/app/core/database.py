@@ -236,6 +236,35 @@ def migrate_database():
             )
         """)
 
+        # N8: trilha de auditoria de ações administrativas. Em produção o usuário
+        # da aplicação deve ter apenas INSERT/SELECT aqui (sem UPDATE/DELETE).
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS auditoria (
+                id         SERIAL PRIMARY KEY,
+                criado_em  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                usuario    TEXT,
+                acao       TEXT NOT NULL,
+                detalhe    TEXT,
+                ip         TEXT
+            )
+        """)
+
+        # N16: unicidade sem distinguir maiúsculas/minúsculas. Só cria o índice se não
+        # houver colisão prévia, para não travar a inicialização; dados devem ser saneados antes.
+        if conn.execute("SELECT COUNT(*) AS n FROM (SELECT 1 FROM usuarios "
+                        "GROUP BY lower(username) HAVING COUNT(*) > 1) d").fetchone()['n'] == 0:
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_usuarios_username_lower "
+                         "ON usuarios (lower(username))")
+        if conn.execute("SELECT COUNT(*) AS n FROM (SELECT 1 FROM usuarios "
+                        "WHERE email IS NOT NULL AND email <> '' "
+                        "GROUP BY lower(email) HAVING COUNT(*) > 1) d").fetchone()['n'] == 0:
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_usuarios_email_lower "
+                         "ON usuarios (lower(email)) WHERE email IS NOT NULL AND email <> ''")
+        if conn.execute("SELECT COUNT(*) AS n FROM (SELECT 1 FROM responsaveis "
+                        "GROUP BY lower(email) HAVING COUNT(*) > 1) d").fetchone()['n'] == 0:
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_responsaveis_email_lower "
+                         "ON responsaveis (lower(email))")
+
 
 def expirar_saidas_nao_liberadas(conn):
     """Marca como 'nao_realizada' as saídas aprovadas cuja data já passou sem terem sido liberadas pela segurança."""
@@ -243,4 +272,14 @@ def expirar_saidas_nao_liberadas(conn):
         UPDATE saidas SET status = 'nao_realizada'
         WHERE status = 'pendente'
           AND data_saida < TO_CHAR((CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date, 'YYYY-MM-DD')
+    """)
+
+
+def expirar_solicitacoes_pendentes(conn):
+    """N10: marca como 'expirada' as solicitações ainda 'aguardando' cuja data já passou,
+    para a fila de aprovação não acumular pedidos que não podem mais ser atendidos."""
+    conn.execute("""
+        UPDATE solicitacoes_saida SET status = 'expirada'
+        WHERE status = 'aguardando'
+          AND data_solicitada < TO_CHAR((CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date, 'YYYY-MM-DD')
     """)
