@@ -72,7 +72,7 @@ class AchadosDbTests(unittest.TestCase):
     def setUp(self):
         with self.get_db() as c:
             c.execute("""TRUNCATE saidas, solicitacoes_saida, vinculos_pais_alunos, tokens_2fa,
-                reset_tokens, reset_tokens_pais, auth_attempts, logs_alunos,
+                tokens_2fa_equipe, reset_tokens, reset_tokens_pais, auth_attempts, logs_alunos,
                 responsaveis, usuarios, alunos RESTART IDENTITY CASCADE""")
         self.hash = generate_password_hash(STRONG, method='pbkdf2:sha256')
         # Isola o diretório de uploads entre testes (fotos/documentos criados por
@@ -108,10 +108,23 @@ class AchadosDbTests(unittest.TestCase):
             c.execute("INSERT INTO vinculos_pais_alunos (responsavel_id,aluno_id) VALUES (%s,%s) ON CONFLICT DO NOTHING", (pid, sid))
 
     def login(self, username):
-        from app.core.clock import school_now  # noqa
+        """Login da equipe. admin/básico passam por 2FA (N4): o helper captura o
+        código enviado por e-mail e conclui a verificação. (vigia entra direto,
+        mas este helper só é usado para admin/básico.)"""
+        from unittest.mock import patch
         cl = self.app.test_client()
-        tok = re.search(r'name="csrf_token" value="([^"]+)"', cl.get('/').get_data(as_text=True)).group(1)
-        cl.post('/', data={'csrf_token': tok, 'u': username, 's': STRONG})
+        tok = self.csrf(cl, '/')
+        emails = []
+
+        def _cap(to, assunto, html):
+            emails.append(html)
+            return True
+
+        with patch('app.core.mailer.enviar_email', side_effect=_cap):
+            resp = cl.post('/', data={'csrf_token': tok, 'u': username, 's': STRONG})
+        if (resp.location or '').endswith('/verificar'):
+            codigo = re.search(r'>(\d{6})</div>', ' '.join(emails)).group(1)
+            cl.post('/verificar', data={'csrf_token': self.csrf(cl, '/verificar'), 'codigo': codigo})
         return cl
 
     def csrf(self, cl, path):
@@ -363,6 +376,62 @@ class AchadosDbTests(unittest.TestCase):
             cl.post('/', data={'csrf_token': self.csrf(cl, '/'), 'u': segredo, 's': 'x'})
         registrado = ' '.join(str(a) for call in spy.call_args_list for a in call.args)
         self.assertNotIn(segredo, registrado)   # o texto digitado não vai para o log
+
+    # ----- N4 (2FA da equipe) -----
+    def _login_pede_codigo(self, cl, username, senha=STRONG):
+        """POST das credenciais; devolve (resposta, código 2FA capturado do e-mail)."""
+        from unittest.mock import patch
+        tok = self.csrf(cl, '/')
+        emails = []
+
+        def _cap(to, assunto, html):
+            emails.append(html)
+            return True
+
+        with patch('app.core.mailer.enviar_email', side_effect=_cap):
+            resp = cl.post('/', data={'csrf_token': tok, 'u': username, 's': senha})
+        m = re.search(r'>(\d{6})</div>', ' '.join(emails)) if emails else None
+        return resp, (m.group(1) if m else None)
+
+    def test_n4_senha_correta_sozinha_nao_loga(self):
+        admin_u = self.mk_admin()
+        cl = self.app.test_client()
+        resp, codigo = self._login_pede_codigo(cl, admin_u)
+        self.assertEqual(resp.location, '/verificar')   # redireciona ao 2FA
+        self.assertIsNotNone(codigo)                     # código foi enviado
+        # Sem concluir o 2FA, a sessão não dá acesso a rota protegida
+        self.assertEqual(cl.get('/inicio').location, '/')
+        with cl.session_transaction() as s:
+            self.assertNotIn('user_id', s)
+
+    def test_n4_codigo_errado_nao_loga_correto_loga(self):
+        admin_u = self.mk_admin()
+        cl = self.app.test_client()
+        resp, codigo = self._login_pede_codigo(cl, admin_u)
+        self.assertEqual(resp.location, '/verificar')
+        errado = '000000' if codigo != '000000' else '111111'
+        cl.post('/verificar', data={'csrf_token': self.csrf(cl, '/verificar'), 'codigo': errado})
+        self.assertEqual(cl.get('/inicio').location, '/')          # código errado não entra
+        cl.post('/verificar', data={'csrf_token': self.csrf(cl, '/verificar'), 'codigo': codigo})
+        self.assertEqual(cl.get('/inicio').status_code, 200)       # código correto entra
+
+    def test_n4_basico_tambem_exige_2fa(self):
+        basico_u = self.mk_basico()
+        cl = self.app.test_client()
+        resp, codigo = self._login_pede_codigo(cl, basico_u)
+        self.assertEqual(resp.location, '/verificar')
+        self.assertIsNotNone(codigo)
+
+    def test_n4_vigia_entra_sem_2fa(self):
+        u = f'vigia_{secrets.token_hex(3)}'
+        with self.get_db() as c:
+            c.execute("INSERT INTO usuarios (username,password,role,email) VALUES (%s,%s,'vigia',%s)",
+                      (u, self.hash, f'{u}@x.test'))
+        cl = self.app.test_client()
+        resp = cl.post('/', data={'csrf_token': self.csrf(cl, '/'), 'u': u, 's': STRONG})
+        self.assertEqual(resp.location, '/inicio')   # vigia (portaria) entra direto
+        with cl.session_transaction() as s:
+            self.assertEqual(s.get('role'), 'vigia')
 
     # ----- N9 -----
     def _xlsx(self, registros):

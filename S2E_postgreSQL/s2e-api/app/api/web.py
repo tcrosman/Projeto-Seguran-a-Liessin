@@ -45,13 +45,18 @@ def register_routes(app):
                 return render_template("auth/login.html", erro="Muitas tentativas de login. Tente novamente em 5 minutos.")
             with get_db() as conn:
                 user = conn.execute(
-                    "SELECT id, role, username, password, auth_version FROM usuarios WHERE LOWER(TRIM(username))=LOWER(%s)",
+                    "SELECT id, role, username, password, auth_version, email FROM usuarios WHERE LOWER(TRIM(username))=LOWER(%s)",
                     (username,)
                 ).fetchone()
 
             if user and check_password_hash(user['password'], senha):
                 # Login OK — zera contadores deste IP
                 clear_failures('staff_login', limit_key)
+                # N4: perfis elevados (admin/básico) exigem 2FA por e-mail. O vigia
+                # (portaria, terminal compartilhado e baixo privilégio) mantém login
+                # direto. A senha correta sozinha não cria sessão para admin/básico.
+                if user['role'] in ('admin', 'basico'):
+                    return _enviar_2fa_equipe(user, ip)
                 log_operacao(user['username'], "LOGIN_SUCESSO", f"role={user['role']}", ip=ip)
                 session.clear()
                 session['user_id'] = user['id']
@@ -65,7 +70,129 @@ def register_routes(app):
                 return render_template("auth/login.html", erro="Usuário ou senha incorretos.", usuario=username)
 
         return render_template("auth/login.html")
-    
+
+    def _enviar_2fa_equipe(user, ip):
+        """N4: gera o código de 2FA, envia por e-mail e guarda sessão temporária.
+
+        Só é chamada após a senha ser validada. Não cria a sessão completa: o
+        acesso só é liberado após a verificação do código em /verificar.
+        """
+        from app.core.mailer import enviar_email
+        email_usuario = (user['email'] or '').strip()
+        if not email_usuario:
+            # Fecha fechado: sem e-mail não há 2FA, então não entra.
+            log_operacao(user['username'], "LOGIN_2FA_SEM_EMAIL", f"role={user['role']}", ip=ip)
+            return render_template("auth/login.html",
+                erro="Sua conta não tem e-mail cadastrado para a verificação em duas "
+                     "etapas. Peça a um administrador para cadastrar seu e-mail.")
+
+        codigo = f"{secrets.randbelow(1000000):06d}"
+        email_failed = False
+        with get_db() as conn:
+            # Serializa a geração por usuário e evita reenvio em duplo-submit (60s).
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (user['id'],))
+            recente = conn.execute(
+                "SELECT 1 FROM tokens_2fa_equipe WHERE usuario_id = %s AND criado_em > NOW() - INTERVAL '60 seconds'",
+                (user['id'],)
+            ).fetchone()
+            if not recente:
+                expires_at = datetime.now() + timedelta(minutes=10)
+                conn.execute("DELETE FROM tokens_2fa_equipe WHERE usuario_id = %s", (user['id'],))
+                conn.execute(
+                    "INSERT INTO tokens_2fa_equipe (usuario_id, token, expires_at) VALUES (%s, %s, %s)",
+                    (user['id'], digest_token(codigo), expires_at)
+                )
+                enviado = enviar_email(
+                    email_usuario,
+                    "Código de verificação — SecureEdu",
+                    f"""<div style="font-family:sans-serif;max-width:400px;margin:0 auto;padding:32px 24px;">
+                      <h2 style="color:#111827;margin-bottom:8px;">Código de verificação</h2>
+                      <p style="color:#6b7280;margin-bottom:24px;">Use o código abaixo para acessar o painel. Ele expira em <strong>10 minutos</strong>.</p>
+                      <div style="font-size:36px;font-weight:800;letter-spacing:8px;color:#2563eb;text-align:center;
+                           background:#eff6ff;padding:20px;border-radius:12px;margin-bottom:24px;">{codigo}</div>
+                      <p style="color:#9ca3af;font-size:12px;">Se você não tentou entrar, troque sua senha.</p>
+                    </div>"""
+                )
+                if not enviado:
+                    conn.execute("DELETE FROM tokens_2fa_equipe WHERE usuario_id = %s", (user['id'],))
+                    email_failed = True
+
+        if email_failed:
+            return render_template("auth/login.html",
+                erro="Não foi possível enviar o código. Tente novamente mais tarde.")
+
+        log_operacao(user['username'], "LOGIN_2FA_ENVIADO", f"role={user['role']}", ip=ip)
+        session.clear()
+        session['staff_temp_id'] = user['id']
+        session['staff_temp_role'] = user['role']
+        session['staff_temp_username'] = user['username']
+        session['staff_temp_auth_version'] = user['auth_version']
+        return redirect("/verificar")
+
+    @app.route("/verificar", methods=["GET", "POST"])
+    def verificar_2fa_equipe():
+        if 'user_id' in session:
+            return redirect("/inicio")
+        if 'staff_temp_id' not in session:
+            return redirect("/")
+        # Reconfere a conta: perfil/versão não podem ter mudado entre o login e aqui.
+        with get_db() as conn:
+            account = conn.execute(
+                "SELECT role, auth_version FROM usuarios WHERE id = %s",
+                (session['staff_temp_id'],),
+            ).fetchone()
+        if (not account or account['auth_version'] != session.get('staff_temp_auth_version')
+                or account['role'] != session.get('staff_temp_role')):
+            session.clear()
+            return redirect("/")
+
+        if request.method == "POST":
+            codigo = request.form.get("codigo", "").strip()
+            uid = session['staff_temp_id']
+            # N7/N4: conta a tentativa de 2FA de forma atômica; ao estourar o limite,
+            # invalida os códigos e exige novo login.
+            if register_attempt('staff_2fa', str(uid)):
+                with get_db() as conn:
+                    conn.execute("DELETE FROM tokens_2fa_equipe WHERE usuario_id = %s", (uid,))
+                session.clear()
+                return redirect("/")
+
+            with get_db() as conn:
+                token_row = conn.execute(
+                    "SELECT id, expires_at FROM tokens_2fa_equipe WHERE usuario_id = %s AND token = %s AND usado = FALSE",
+                    (uid, digest_token(codigo))
+                ).fetchone()
+
+                if not token_row:
+                    return render_template("auth/verify_2fa.html", erro="Código inválido. Verifique o e-mail e tente novamente.")
+
+                expires = token_row['expires_at']
+                if not isinstance(expires, datetime):
+                    expires = datetime.fromisoformat(str(expires))
+                if datetime.now() > expires:
+                    conn.execute("DELETE FROM tokens_2fa_equipe WHERE id = %s", (token_row['id'],))
+                    return render_template("auth/verify_2fa.html", erro="Código expirado. Faça login novamente.", expirado=True)
+
+                consumed = conn.execute(
+                    "UPDATE tokens_2fa_equipe SET usado = TRUE WHERE id = %s AND usado = FALSE RETURNING id",
+                    (token_row['id'],)
+                ).fetchone()
+                if not consumed:
+                    return render_template("auth/verify_2fa.html", erro="Código inválido. Faça login novamente.")
+                conn.execute("DELETE FROM tokens_2fa_equipe WHERE usuario_id = %s", (uid,))
+
+            # Promove para sessão completa
+            clear_failures('staff_2fa', str(uid))
+            log_operacao(session.get('staff_temp_username'), "LOGIN_SUCESSO",
+                         f"role={session.get('staff_temp_role')} (2FA)", ip=request.remote_addr)
+            session['user_id'] = session.pop('staff_temp_id')
+            session['role'] = session.pop('staff_temp_role')
+            session['username'] = session.pop('staff_temp_username')
+            session['auth_version'] = session.pop('staff_temp_auth_version')
+            return redirect("/inicio")
+
+        return render_template("auth/verify_2fa.html")
+
     @app.route("/inicio")
     @login_required
     def inicio():

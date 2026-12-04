@@ -178,6 +178,18 @@ def migrate_database():
             )
         """)
 
+        # N4: 2FA por e-mail para a equipe com perfil elevado (admin/básico).
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tokens_2fa_equipe (
+                id             SERIAL PRIMARY KEY,
+                usuario_id     INTEGER NOT NULL,
+                token          TEXT NOT NULL,
+                expires_at     TIMESTAMP NOT NULL,
+                usado          BOOLEAN DEFAULT FALSE,
+                criado_em      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         # Solicitações de saída criadas pelos responsáveis (revisadas pelo admin antes de virar saida)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS solicitacoes_saida (

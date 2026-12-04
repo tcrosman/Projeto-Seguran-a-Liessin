@@ -81,6 +81,7 @@ class PostgresFlowTests(unittest.TestCase):
                 conn.execute('DELETE FROM responsaveis WHERE id = %s', (self.parent_id,))
             for staff_id in self.staff_ids:
                 conn.execute('DELETE FROM reset_tokens WHERE user_id = %s', (staff_id,))
+                conn.execute('DELETE FROM tokens_2fa_equipe WHERE usuario_id = %s', (staff_id,))
                 conn.execute('DELETE FROM usuarios WHERE id = %s', (staff_id,))
 
     def csrf(self, client, path):
@@ -91,11 +92,28 @@ class PostgresFlowTests(unittest.TestCase):
         return match.group(1)
 
     def staff_login(self, role):
+        from unittest.mock import patch
         client = self.app.test_client()
         csrf = self.csrf(client, '/')
-        response = client.post('/', data={
-            'csrf_token': csrf, 'u': self.staff_names[role], 's': self.staff_password,
-        })
+        emails = []
+
+        def _cap(to, subject, html):
+            emails.append(html)
+            return True
+
+        with patch('app.core.mailer.enviar_email', side_effect=_cap):
+            response = client.post('/', data={
+                'csrf_token': csrf, 'u': self.staff_names[role], 's': self.staff_password,
+            })
+        if role == 'vigia':
+            # N4: o vigia (portaria) entra direto, sem 2FA.
+            self.assertEqual(response.location, '/inicio')
+            return client
+        # N4: admin/básico passam por 2FA por e-mail.
+        self.assertEqual(response.location, '/verificar')
+        codigo = re.search(r'>(\d{6})</div>', ' '.join(emails)).group(1)
+        csrf = self.csrf(client, '/verificar')
+        response = client.post('/verificar', data={'csrf_token': csrf, 'codigo': codigo})
         self.assertEqual(response.location, '/inicio')
         return client
 

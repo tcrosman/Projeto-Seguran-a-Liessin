@@ -6,11 +6,11 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **52 testes passam** (29 originais + 23 novos), sem
+- **Estado dos testes:** **56 testes passam** (29 originais + 27 novos), sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
-- **Achados corrigidos:** 13 de 18 (N1, N2, N4-senha, N6, N7, N8, N9, N10, N11,
-  N12, N14, N15, N16).
+- **Achados corrigidos:** 14 de 18 (N1, N2, **N4 completo**, N6, N7, N8, N9, N10,
+  N11, N12, N14, N15, N16).
 - **Arquivo de testes novo:** `s2e-api/tests/test_achados_seguranca.py`.
 
 > Os 18 achados foram numerados N1–N18 na revisão do código. Este README cobre o
@@ -69,18 +69,39 @@ antigas primeiro) e o histórico paginado à parte.
 **Arquivos:** `app/api/web.py`.
 **Teste:** `test_n2_pendencia_antiga_aparece_apesar_do_limite`.
 
-### N4 (parte) — Política de senha fraca *(gravidade: alta)*
+### N4 — Autenticação fraca da equipe *(gravidade: alta)* — **completo**
 
-**Problema:** a política exigia só 8 caracteres e composição simples; senhas
-previsíveis como `Senha@123456`, `Password1!`, `Liessin2024!` passavam.
+Dois problemas no mesmo achado: política de senha fraca **e** ausência de 2FA na
+equipe. Ambos corrigidos.
 
-**Correção:** mínimo **12 caracteres**, exige minúscula, e recusa senhas
-previsíveis (lista local: `senha`, `password`, nomes da escola/sistema, sequências).
-Checagem 100% local, sem consulta externa.
+**Parte 1 — Política de senha.** Exigia só 8 caracteres e composição simples;
+senhas previsíveis como `Senha@123456`, `Password1!`, `Liessin2024!` passavam.
+*Correção:* mínimo **12 caracteres**, exige minúscula e recusa senhas previsíveis
+(lista local: `senha`, `password`, nomes da escola/sistema, sequências). Checagem
+100% local.
+*Arquivos:* `app/schemas/user_schema.py`.
+*Testes:* `test_rejeita_senhas_fracas_e_previsiveis`, `test_aceita_senha_forte`.
 
-**Arquivos:** `app/schemas/user_schema.py`.
-**Testes:** `test_rejeita_senhas_fracas_e_previsiveis`, `test_aceita_senha_forte`.
-**Falta a outra metade do N4 — ver "O que falta" (2FA da equipe).**
+**Parte 2 — 2FA por e-mail para admin/Básico.** Admin e Básico entravam só com
+senha; os pais já tinham 2FA. Uma senha vazada dava acesso total ao painel.
+*Correção:* após validar a senha, os perfis **admin e Básico** recebem um código de
+6 dígitos por e-mail (expira em 10 min) e só obtêm sessão completa após verificá-lo
+em `/verificar`. A senha correta sozinha cria apenas uma **sessão temporária** que
+não acessa nenhuma rota protegida. O mesmo `register_attempt` do N7 limita as
+tentativas de código (atômico, por usuário). Espelha o fluxo de 2FA dos pais:
+código com HMAC (`digest_token`), trava por usuário e guarda de duplo-submit (60s).
+- **Escopo:** o **vigia** (portaria) mantém login direto — é terminal compartilhado,
+  de baixo privilégio (só vê a lista de saídas do dia). Decisão documentada; a escola
+  pode estender o 2FA ao vigia depois.
+- **Fecha fechado:** conta admin/Básico **sem e-mail** não loga (mostra aviso para
+  cadastrar o e-mail) em vez de pular o 2FA. **Atenção de implantação:** garanta que
+  todo admin/Básico tenha e-mail válido antes de subir, e mantenha ao menos um admin
+  com e-mail confirmado para não se trancar para fora.
+*Arquivos:* `app/core/database.py` (tabela `tokens_2fa_equipe`), `app/api/web.py`
+(login + rota `/verificar`), `app/templates/auth/verify_2fa.html` (tela).
+*Testes:* `test_n4_senha_correta_sozinha_nao_loga`,
+`test_n4_codigo_errado_nao_loga_correto_loga`, `test_n4_basico_tambem_exige_2fa`,
+`test_n4_vigia_entra_sem_2fa`.
 
 ### N6 — Edição de saída sem validação, trava, sincronia ou auditoria *(gravidade: média)*
 
@@ -245,15 +266,12 @@ maiúsculas; `Caso` e `caso` podiam coexistir e o login casava com as duas.
 
 ## O que falta
 
-### Correções de código (próximas levas)
+### Correções de código
 
-| Achado | Gravidade | O que é | Por que ainda não foi feito |
-| --- | --- | --- | --- |
-| **N4 (2FA da equipe)** | alta | Admin e Básico entram só com senha; os pais já têm 2FA | Mexe no fluxo crítico de login (sessão temporária, nova tela, armazenamento de token). Merece uma leva isolada e bem testada. |
-
-> **N9, N11 e N12 foram corrigidos** nesta leva — ver "O que mudou". Para N11 e N12
-> foi aplicado o padrão mais restritivo; a escola pode afrouxar depois, num único
-> ponto do código.
+> **Todas as correções de código foram feitas** (N1, N2, N4, N6, N7, N8, N9, N10,
+> N11, N12, N14, N15, N16 — 14/18). Para N11 e N12 foi aplicado o padrão mais
+> restritivo; a escola pode afrouxar depois, num único ponto do código. O que resta
+> depende de infraestrutura/plataforma ou de decisão da escola (abaixo).
 
 ### Depende de infraestrutura (itens I/J do plano)
 

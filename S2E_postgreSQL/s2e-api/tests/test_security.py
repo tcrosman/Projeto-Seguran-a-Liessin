@@ -45,9 +45,9 @@ class FakeDb:
         self.departures = []
         self.departure_queries = []
         self.users = {
-            'admin': {'id': 1, 'username': 'admin', 'role': 'admin', 'auth_version': 0, 'password': generate_password_hash('Senha@123456', method='pbkdf2:sha256')},
-            'basico': {'id': 2, 'username': 'basico', 'role': 'basico', 'auth_version': 0, 'password': generate_password_hash('Senha@123456', method='pbkdf2:sha256')},
-            'vigia': {'id': 3, 'username': 'vigia', 'role': 'vigia', 'auth_version': 0, 'password': generate_password_hash('Senha@123456', method='pbkdf2:sha256')},
+            'admin': {'id': 1, 'username': 'admin', 'role': 'admin', 'auth_version': 0, 'email': 'admin@example.test', 'password': generate_password_hash('Senha@123456', method='pbkdf2:sha256')},
+            'basico': {'id': 2, 'username': 'basico', 'role': 'basico', 'auth_version': 0, 'email': 'basico@example.test', 'password': generate_password_hash('Senha@123456', method='pbkdf2:sha256')},
+            'vigia': {'id': 3, 'username': 'vigia', 'role': 'vigia', 'auth_version': 0, 'email': 'vigia@example.test', 'password': generate_password_hash('Senha@123456', method='pbkdf2:sha256')},
         }
 
     def execute(self, sql, params=()):
@@ -173,16 +173,27 @@ class SecurityTests(unittest.TestCase):
             with self.subTest(role=role):
                 self.client = self.app.test_client()
                 csrf = self.csrf()
-                with patch.object(web, 'register_attempt', return_value=False), patch.object(web, 'clear_failures'):
+                with patch.object(web, 'register_attempt', return_value=False), \
+                        patch.object(web, 'clear_failures'), \
+                        patch('app.core.mailer.enviar_email', return_value=True):
                     response = self.client.post('/', data={'csrf_token': csrf, 'u': role, 's': 'Senha@123456'})
                 self.assertEqual(response.status_code, 302)
-                with self.client.session_transaction() as state:
-                    self.assertEqual(state['role'], role)
-                csrf = self.csrf()
-                response = self.client.post('/logout', data={'csrf_token': csrf})
-                self.assertEqual(response.status_code, 302)
-                with self.client.session_transaction() as state:
-                    self.assertNotIn('user_id', state)
+                if role == 'vigia':
+                    # Vigia (portaria) entra direto.
+                    with self.client.session_transaction() as state:
+                        self.assertEqual(state['role'], role)
+                    csrf = self.csrf()
+                    response = self.client.post('/logout', data={'csrf_token': csrf})
+                    self.assertEqual(response.status_code, 302)
+                    with self.client.session_transaction() as state:
+                        self.assertNotIn('user_id', state)
+                else:
+                    # N4: admin/básico exigem 2FA — a senha sozinha NÃO cria sessão.
+                    self.assertTrue(response.location.endswith('/verificar'))
+                    with self.client.session_transaction() as state:
+                        self.assertNotIn('user_id', state)
+                        self.assertNotIn('role', state)
+                        self.assertEqual(state.get('staff_temp_role'), role)
 
     def test_role_checks_on_direct_urls(self):
         for role, forbidden in (
