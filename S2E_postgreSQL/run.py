@@ -12,4 +12,8 @@ if __name__ == "__main__":
     port = int(os.getenv('PORT', 8004))
     debug = (os.getenv('APP_ENV', 'production').lower() == 'development'
              and os.getenv('FLASK_DEBUG', 'false').lower() == 'true')
-    app.run(host='127.0.0.1' if debug else '0.0.0.0', port=port, debug=debug)
+    # N17: o servidor embutido do Werkzeug nunca deve ser exposto em todas as
+    # interfaces de rede. Em produção use um servidor WSGI (ex.: waitress ou
+    # gunicorn servindo 'run:app') atrás de um proxy reverso; este bloco é só
+    # para execução local, então fica sempre no host de loopback.
+    app.run(host='127.0.0.1', port=port, debug=debug)

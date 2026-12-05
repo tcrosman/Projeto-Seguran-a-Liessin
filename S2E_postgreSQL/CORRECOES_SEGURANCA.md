@@ -6,11 +6,11 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **56 testes passam** (29 originais + 27 novos), sem
+- **Estado dos testes:** **59 testes passam** (29 originais + 30 novos), sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
-- **Achados corrigidos:** 14 de 18 (N1, N2, **N4 completo**, N6, N7, N8, N9, N10,
-  N11, N12, N14, N15, N16).
+- **Achados corrigidos:** 16 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
+  N10, N11, N12, N14, N15, N16, N17).
 - **Arquivo de testes novo:** `s2e-api/tests/test_achados_seguranca.py`.
 
 > Os 18 achados foram numerados N1–N18 na revisão do código. Este README cobre o
@@ -262,25 +262,57 @@ maiúsculas; `Caso` e `caso` podiam coexistir e o login casava com as duas.
 **Arquivos:** `app/core/database.py`.
 **Teste:** `test_n16_username_case_insensitive_unico`.
 
+### N5 — Logout não invalidava a sessão no servidor *(gravidade: média)*
+
+**Problema:** a sessão do Flask é um cookie assinado no cliente. O logout só
+esvaziava o cookie do próprio navegador; uma cópia do cookie capturada antes do
+logout (ex.: terminal compartilhado, XSS, histórico) continuava válida até
+expirar, porque o servidor não guardava nada que a invalidasse.
+
+**Correção:** o logout agora **incrementa `auth_version`** no banco (equipe em
+`usuarios`, responsável em `responsaveis`). O middleware já compara, a cada
+requisição, o `auth_version` do cookie com o do banco; ao divergir, limpa a
+sessão. Assim, qualquer cookie ainda em circulação é rejeitado na requisição
+seguinte. Efeito colateral aceito: o logout encerra **todas** as sessões abertas
+daquele usuário, não só a do navegador atual — o comportamento esperado de um
+"sair".
+
+**Arquivos:** `app/api/web.py` (equipe), `app/api/pais.py` (responsáveis).
+**Testes:** `test_n5_logout_equipe_invalida_cookie_antigo` (reusa o cookie
+capturado antes do logout e confirma que não loga mais),
+`test_n5_logout_pai_invalida_auth_version`.
+
+### N17 — `run.py` da raiz expunha o servidor embutido em todas as interfaces *(gravidade: média)*
+
+**Problema:** fora do modo debug, o `run.py` da raiz subia o servidor de
+desenvolvimento do Werkzeug em `0.0.0.0` (todas as interfaces de rede),
+expondo-o diretamente na rede em vez de só no loopback.
+
+**Correção:** o bloco `__main__` fixa o host em `127.0.0.1`. O servidor embutido
+é só para execução local; em produção o deploy deve usar um servidor WSGI
+(ex.: waitress ou gunicorn servindo `run:app`) atrás de um proxy reverso.
+
+**Arquivos:** `run.py` (raiz).
+**Teste:** `test_n17_run_py_da_raiz_nao_expoe_em_todas_as_interfaces` (garante que
+o código de bind não usa `0.0.0.0`).
+
 ---
 
 ## O que falta
 
 ### Correções de código
 
-> **Todas as correções de código foram feitas** (N1, N2, N4, N6, N7, N8, N9, N10,
-> N11, N12, N14, N15, N16 — 14/18). Para N11 e N12 foi aplicado o padrão mais
-> restritivo; a escola pode afrouxar depois, num único ponto do código. O que resta
-> depende de infraestrutura/plataforma ou de decisão da escola (abaixo).
+> **Todas as correções de código foram feitas** (N1, N2, N4, N5, N6, N7, N8, N9,
+> N10, N11, N12, N14, N15, N16, N17 — 16/18). Para N11 e N12 foi aplicado o padrão
+> mais restritivo; a escola pode afrouxar depois, num único ponto do código. O que
+> resta depende de infraestrutura/plataforma ou de decisão da escola (abaixo).
 
 ### Depende de infraestrutura (itens I/J do plano)
 
 | Achado | O que é | Dependência |
 | --- | --- | --- |
 | **N3** | No modo `sql`, o banco escolar é consultado a cada requisição do pai (inclusive cada foto) | Cache/janela de reconfirmação; só pesa quando o modo `sql` for ativado. |
-| **N5** | Logout não invalida a sessão (cookie continua válido até expirar) | Sessões no servidor ou `auth_version` no logout. |
 | **N13** | Uma conexão nova ao banco por consulta (sem pool) | Pool de conexões (PgBouncer ou `ThreadedConnectionPool`). |
-| **N17** | `run.py` da raiz sobe em `0.0.0.0` fora do modo debug | Remover o arquivo ou fixar `127.0.0.1` + configuração de deploy. |
 | **ProxyFix (J)** | Atrás do Nginx todo IP vira 127.0.0.1; limite por IP não funciona | `ProxyFix` + confiar no proxy; habilita o limite por IP do N7. |
 
 ### Complementos de infraestrutura dos itens já corrigidos

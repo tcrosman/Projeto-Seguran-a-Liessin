@@ -576,6 +576,44 @@ class AchadosDbTests(unittest.TestCase):
         resp = admin.get(f'/uploads/{rel}')
         self.assertEqual(resp.status_code, 200)   # Avançado mantém o acesso
 
+    # ----- N5 -----
+    def test_n5_logout_equipe_invalida_cookie_antigo(self):
+        """Após o logout da equipe, um cookie capturado antes dele não loga mais."""
+        admin = self.login(self.mk_admin())
+        self.assertEqual(admin.get('/inicio').status_code, 200)   # está logado
+        roubado = admin.get_cookie('session').value               # cópia do cookie
+        admin.post('/logout', data={'csrf_token': self.csrf(admin, '/inicio')})
+        atacante = self.app.test_client()
+        atacante.set_cookie('session', roubado)                   # reusa o cookie
+        resp = atacante.get('/inicio')
+        self.assertNotEqual(resp.status_code, 200)                # sessão rejeitada
+        self.assertTrue((resp.location or '').endswith('/'))      # volta ao login
+
+    def test_n5_logout_pai_invalida_auth_version(self):
+        """O logout do responsável incrementa auth_version (invalida cookies vivos)."""
+        pid = self.mk_parent('p@x.test')
+        cl = self.app.test_client()
+        tok = self.csrf(cl, '/pais/login')          # semeia o csrf na sessão anônima
+        with cl.session_transaction() as s:
+            s['pai_id'] = pid
+            s['pai_email'] = 'p@x.test'
+            s['pai_nome'] = 'Resp'
+            s['auth_version'] = 0
+        cl.post('/pais/logout', data={'csrf_token': tok})
+        with self.get_db() as c:
+            av = c.execute("SELECT auth_version FROM responsaveis WHERE id=%s", (pid,)).fetchone()['auth_version']
+        self.assertEqual(av, 1)                     # original: continuava 0
+
+    # ----- N17 -----
+    def test_n17_run_py_da_raiz_nao_expoe_em_todas_as_interfaces(self):
+        """O run.py da raiz não deve subir o servidor embutido em 0.0.0.0."""
+        raiz = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))), 'run.py')
+        with open(raiz, encoding='utf-8-sig') as f:
+            # ignora comentários: só o código que de fato faz o bind importa
+            codigo = ''.join(l.split('#', 1)[0] for l in f)
+        self.assertNotIn('0.0.0.0', codigo)
+
 
 if __name__ == '__main__':
     unittest.main()

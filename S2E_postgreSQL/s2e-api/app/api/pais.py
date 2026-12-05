@@ -643,13 +643,12 @@ def register_parent_routes(app):
 
     @app.route("/pais/logout", methods=["POST"])
     def pais_logout():
-        session.pop('pai_id', None)
-        session.pop('pai_email', None)
-        session.pop('pai_nome', None)
-        session.pop('pai_temp_id', None)
-        session.pop('pai_temp_email', None)
-        session.pop('pai_temp_nome', None)
-        session.pop('pai_temp_auth_version', None)
-        session.pop('auth_version', None)
-        session.pop('pai_2fa_falhas', None)
+        pid = session.get('pai_id')
+        if pid is not None:
+            # N5: invalida a sessão também no servidor incrementando auth_version,
+            # para que cookies ainda em circulação sejam rejeitados pelo middleware
+            # na próxima requisição (não basta esvaziar o cookie do próprio cliente).
+            with get_db() as conn:
+                conn.execute("UPDATE responsaveis SET auth_version = auth_version + 1 WHERE id = %s", (pid,))
+        session.clear()
         return redirect("/pais/login")

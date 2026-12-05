@@ -214,6 +214,13 @@ def register_routes(app):
     @app.route("/logout", methods=["POST"])
     def logout():
         log_operacao(session.get('username', 'desconhecido'), "LOGOUT", "", ip=request.remote_addr)
+        uid = session.get('user_id')
+        if uid is not None:
+            # N5: invalida a sessão também no servidor. Incrementa auth_version
+            # para que qualquer cookie ainda em circulação (ex.: capturado antes
+            # do logout) seja rejeitado pelo middleware na próxima requisição.
+            with get_db() as conn:
+                conn.execute("UPDATE usuarios SET auth_version = auth_version + 1 WHERE id = %s", (uid,))
         session.clear()
         return redirect("/")
     
