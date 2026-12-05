@@ -6,11 +6,12 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **59 testes passam** (29 originais + 30 novos), sem
+- **Estado dos testes:** **61 testes passam** (29 originais + 32 novos), sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
 - **Achados corrigidos:** 16 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
-  N10, N11, N12, N14, N15, N16, N17).
+  N10, N11, N12, N14, N15, N16, N17) **+ ProxyFix (item J)**, que liga o limite
+  por IP real do N7 quando o app roda atrás de um proxy reverso.
 - **Arquivo de testes novo:** `s2e-api/tests/test_achados_seguranca.py`.
 
 > Os 18 achados foram numerados N1–N18 na revisão do código. Este README cobre o
@@ -136,9 +137,9 @@ por cadastro.
 **Arquivos:** `app/core/rate_limit.py`, `app/api/web.py`, `app/api/pais.py`.
 **Testes:** `test_n7_login_concorrente_respeita_o_limite`,
 `test_n7_cadastro_nao_inunda_administradores`.
-**Observação:** o limite por **IP real** (em vez de por conta) depende do `ProxyFix`
-(item J / infraestrutura). O que foi feito agora é por conta e funciona atrás do
-proxy; a correção não depende do ProxyFix.
+**Observação:** o limite por **IP real** (em vez de por conta) é ligado pelo
+`ProxyFix` (item J, abaixo), agora implementado. O limite por conta funciona
+mesmo sem ele; o `ProxyFix` acrescenta o limite por IP quando há proxy reverso.
 
 ### N8 — Auditoria incompleta e usuário digitado indo para o log *(gravidade: média)*
 
@@ -296,6 +297,25 @@ expondo-o diretamente na rede em vez de só no loopback.
 **Teste:** `test_n17_run_py_da_raiz_nao_expoe_em_todas_as_interfaces` (garante que
 o código de bind não usa `0.0.0.0`).
 
+### ProxyFix (item J) — liga o limite por IP real do N7 atrás do proxy *(gravidade: média)*
+
+**Problema:** com o app atrás de um proxy reverso (ex.: Nginx), todas as
+requisições chegam de `127.0.0.1`. Como o `request.remote_addr` passava a ser
+sempre o loopback, o limite por IP do N7 não distinguia clientes — por isso a
+correção do N7 caía no limite por **conta** quando o IP era `127.0.0.1`.
+
+**Correção:** `create_app()` passa a envolver o app com o `ProxyFix` do Werkzeug,
+que lê o IP real do cliente em `X-Forwarded-For`. Isso só é ativado quando
+`TRUST_PROXY_HOPS` indica **quantos proxies há à frente** (padrão `0` = sem
+proxy): confiar nesses cabeçalhos sem um proxy real deixaria qualquer cliente
+forjar o próprio IP e furar o limite, então o padrão é **não confiar**. Em
+produção atrás de um Nginx, defina `TRUST_PROXY_HOPS=1`; o limite por IP real do
+N7 passa a valer.
+
+**Arquivos:** `app/__init__.py`.
+**Testes:** `test_proxyfix_usa_ip_real_quando_confia_no_proxy`,
+`test_proxyfix_ignora_forwarded_sem_proxy_confiavel`.
+
 ---
 
 ## O que falta
@@ -313,13 +333,16 @@ o código de bind não usa `0.0.0.0`).
 | --- | --- | --- |
 | **N3** | No modo `sql`, o banco escolar é consultado a cada requisição do pai (inclusive cada foto) | Cache/janela de reconfirmação; só pesa quando o modo `sql` for ativado. |
 | **N13** | Uma conexão nova ao banco por consulta (sem pool) | Pool de conexões (PgBouncer ou `ThreadedConnectionPool`). |
-| **ProxyFix (J)** | Atrás do Nginx todo IP vira 127.0.0.1; limite por IP não funciona | `ProxyFix` + confiar no proxy; habilita o limite por IP do N7. |
+
+> O **ProxyFix (item J)** já foi feito em código (ver seção acima); falta apenas o
+> ajuste de implantação: definir `TRUST_PROXY_HOPS` conforme a topologia do proxy.
 
 ### Complementos de infraestrutura dos itens já corrigidos
 
 - **N8:** garantir no banco que o usuário da aplicação tenha só `INSERT`/`SELECT` em
   `auditoria`; rotação e externalização dos logs em arquivo.
-- **N7:** limite por IP real (depende do ProxyFix).
+- **N7:** o limite por IP real passa a valer com `TRUST_PROXY_HOPS` definido em
+  produção (ProxyFix já implementado).
 
 ### Decisão da escola (não é bug de código)
 

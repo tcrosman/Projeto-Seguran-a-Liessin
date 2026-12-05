@@ -604,6 +604,35 @@ class AchadosDbTests(unittest.TestCase):
             av = c.execute("SELECT auth_version FROM responsaveis WHERE id=%s", (pid,)).fetchone()['auth_version']
         self.assertEqual(av, 1)                     # original: continuava 0
 
+    # ----- ProxyFix (J) — habilita o limite por IP real do N7 -----
+    def _app_proxy(self, hops):
+        """Cria uma instância do app com TRUST_PROXY_HOPS=<hops> e uma rota de
+        diagnóstico que devolve o IP visto (request.remote_addr)."""
+        from flask import request as flask_request
+        from app import create_app
+        prev = os.environ.get('TRUST_PROXY_HOPS')
+        os.environ['TRUST_PROXY_HOPS'] = str(hops)
+        try:
+            app = create_app()
+        finally:
+            if prev is None:
+                os.environ.pop('TRUST_PROXY_HOPS', None)
+            else:
+                os.environ['TRUST_PROXY_HOPS'] = prev
+        app.config['TESTING'] = True
+        app.add_url_rule('/__ip__', '__ip__', lambda: flask_request.remote_addr or '')
+        return app
+
+    def test_proxyfix_usa_ip_real_quando_confia_no_proxy(self):
+        app = self._app_proxy(1)   # um proxy à frente (ex.: Nginx)
+        r = app.test_client().get('/__ip__', headers={'X-Forwarded-For': '203.0.113.9'})
+        self.assertEqual(r.get_data(as_text=True), '203.0.113.9')   # IP real do cliente
+
+    def test_proxyfix_ignora_forwarded_sem_proxy_confiavel(self):
+        app = self._app_proxy(0)   # padrão: não confia em X-Forwarded-For
+        r = app.test_client().get('/__ip__', headers={'X-Forwarded-For': '203.0.113.9'})
+        self.assertEqual(r.get_data(as_text=True), '127.0.0.1')     # cabeçalho ignorado
+
     # ----- N17 -----
     def test_n17_run_py_da_raiz_nao_expoe_em_todas_as_interfaces(self):
         """O run.py da raiz não deve subir o servidor embutido em 0.0.0.0."""

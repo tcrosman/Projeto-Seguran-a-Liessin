@@ -30,6 +30,27 @@ def create_app():
         SESSION_COOKIE_SAMESITE='Lax',
     )
 
+    # N7/ProxyFix: atrás de um proxy reverso (ex.: Nginx), o IP real do cliente
+    # chega em X-Forwarded-For e sem tratamento todo request aparece como
+    # 127.0.0.1 — o que desativa na prática o limite por IP do N7. Só confiamos
+    # nesses cabeçalhos quando TRUST_PROXY_HOPS diz quantos proxies há à frente
+    # (padrão 0 = sem proxy). Confiar neles sem proxy deixaria qualquer cliente
+    # forjar o próprio IP e furar o limite, por isso o padrão é não confiar.
+    _raw_hops = os.getenv('TRUST_PROXY_HOPS', '0')
+    try:
+        _proxy_hops = int(_raw_hops)
+    except ValueError:
+        raise RuntimeError("TRUST_PROXY_HOPS deve ser um inteiro (nº de proxies à frente; 0 = sem proxy).")
+    if _proxy_hops < 0:
+        raise RuntimeError("TRUST_PROXY_HOPS não pode ser negativo.")
+    if _proxy_hops > 0:
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=_proxy_hops, x_proto=_proxy_hops,
+            x_host=_proxy_hops, x_port=_proxy_hops,
+        )
+
     # Criar pastas necessárias
     os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
     os.makedirs(os.path.join(app.config['UPLOAD_FOLDER'], 'photos'), exist_ok=True)
