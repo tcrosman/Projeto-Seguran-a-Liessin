@@ -119,11 +119,15 @@ class FlowDb:
                 'responsavel_nome': 'Responsável', 'responsavel_email': 'parent@example.test',
                 'aluno_nome': 'Aluno',
             })
+        if 'FROM solicitacoes_saida ss' in sql and "r.status = 'aprovado'" in sql:
+            # Barreira final da liberação: vínculo ativo e conta aprovada.
+            return Cursor({'ok': 1})
         if 'SELECT 1 FROM saidas WHERE aluno' in sql:
             return Cursor()
         if 'SELECT s.data_saida, s.horario' in sql:
             return Cursor({'data_saida': datetime.now().strftime('%Y-%m-%d'),
-                           'horario': '12:00', 'aluno_id': 5, 'aluno_nome': 'Aluno'})
+                           'horario': '12:00', 'solicitacao_id': 12,
+                           'aluno_id': 5, 'aluno_nome': 'Aluno'})
         if 'SELECT r.email' in sql:
             return Cursor(rows=[])
         return Cursor()

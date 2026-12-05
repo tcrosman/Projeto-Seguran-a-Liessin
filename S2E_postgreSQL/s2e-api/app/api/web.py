@@ -660,7 +660,8 @@ def register_routes(app):
     def concluir_saida(id_saida):
         with get_db() as conn:
             saida = conn.execute("""
-                SELECT s.data_saida, s.horario, a.id AS aluno_id, a.nome AS aluno_nome
+                SELECT s.data_saida, s.horario, s.solicitacao_id,
+                       a.id AS aluno_id, a.nome AS aluno_nome
                 FROM saidas s
                 JOIN alunos a ON a.id = s.aluno
                 WHERE s.id = %s AND s.status = 'pendente' AND s.data_saida = %s
@@ -670,6 +671,31 @@ def register_routes(app):
             if not saida:
                 flash("Saída não encontrada ou já liberada.", "error")
                 return redirect("/saidas")
+
+            # Barreira final: para saídas que vieram de um pedido de responsável,
+            # reconfere no momento da liberação que o vínculo responsável↔aluno
+            # ainda existe e que a conta do responsável continua aprovada. Cobre o
+            # caso de o vínculo ter sido removido APÓS a aprovação sem passar pelo
+            # bloqueio (ex.: reconciliação com o cadastro escolar). Saídas
+            # registradas direto pela equipe (sem solicitacao_id) não têm esse
+            # vínculo e seguem como estão. Não realiza em vez de liberar.
+            if saida['solicitacao_id'] is not None:
+                autorizado = conn.execute("""
+                    SELECT 1
+                    FROM solicitacoes_saida ss
+                    JOIN responsaveis r ON r.id = ss.responsavel_id
+                    JOIN vinculos_pais_alunos v
+                         ON v.responsavel_id = ss.responsavel_id AND v.aluno_id = ss.aluno_id
+                    WHERE ss.id = %s AND r.status = 'aprovado'
+                """, (saida['solicitacao_id'],)).fetchone()
+                if not autorizado:
+                    conn.execute("UPDATE saidas SET status = 'nao_realizada' WHERE id = %s", (id_saida,))
+                    registrar_evento(session.get('username'), 'LIBERACAO_BLOQUEADA',
+                                     f"saida={id_saida} aluno={saida['aluno_id']} vinculo/conta invalidos",
+                                     ip=request.remote_addr)
+                    flash("Liberação bloqueada: o vínculo do responsável com este aluno não está "
+                          "mais ativo. Confira com a secretaria antes de liberar.", "error")
+                    return redirect("/saidas")
 
             conn.execute("UPDATE saidas SET status = 'concluida', usuario_autorizou = %s WHERE id = %s",
                          (session['user_id'], id_saida))

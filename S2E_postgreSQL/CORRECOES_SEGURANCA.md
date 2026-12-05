@@ -6,7 +6,7 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **62 testes passam** (29 originais + 33 novos), sem
+- **Estado dos testes:** **65 testes passam** (29 originais + 36 novos), sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
 - **Achados corrigidos:** 17 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
@@ -57,6 +57,27 @@ filho já desvinculado.
 **Arquivos:** `app/api/web.py`, `app/api/pais.py`.
 **Testes:** `test_n1_nao_aprova_solicitacao_de_conta_bloqueada`,
 `test_n1_nao_aprova_apos_vinculo_revogado`, `test_n1_bloquear_cancela_pendencias`.
+
+### N1 (extensão) — barreira final na liberação pela portaria *(gravidade: média)*
+
+**Problema (achado na revisão do fluxo de saída):** o vínculo e o status da conta
+eram conferidos na **aprovação** e o **bloqueio** cancelava as pendências — mas a
+**liberação** em si (`concluir_saida`) confiava na ordem já aprovada e não
+reconferia nada. Se o vínculo fosse removido **depois** da aprovação sem passar
+pelo bloqueio (ex.: reconciliação com o cadastro escolar no modo `sql`), a
+portaria ainda conseguia liberar o aluno com base na ordem antiga.
+
+**Correção:** no momento da liberação, para saídas originadas de um pedido de
+responsável (`solicitacao_id` preenchido), revalida-se que o vínculo
+responsável↔aluno ainda existe **e** que a conta está `aprovado`. Se não, a saída
+é marcada como `nao_realizada` (em vez de liberada), com registro em auditoria e
+aviso para conferir com a secretaria. Saídas registradas direto pela equipe (sem
+`solicitacao_id`) não têm esse vínculo e seguem liberando normalmente.
+
+**Arquivos:** `app/api/web.py`.
+**Testes:** `test_fluxo_liberacao_bloqueada_apos_vinculo_removido`,
+`test_fluxo_liberacao_ok_com_vinculo_ativo`,
+`test_fluxo_liberacao_direta_da_equipe_nao_depende_de_vinculo`.
 
 ### N2 — Fila de aprovação escondia pendências *(gravidade: alta)*
 

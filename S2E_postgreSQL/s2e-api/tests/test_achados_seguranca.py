@@ -672,6 +672,73 @@ class AchadosDbTests(unittest.TestCase):
                 os.environ['DB_POOL_SIZE'] = prev
             reset()   # deixa o pool limpo para os demais testes
 
+    # ----- Revisão do fluxo de saída: barreira final na liberação -----
+    def _saida_pendente_de_pedido(self, pid, sid, dia=None):
+        """Cria uma solicitação aprovada e a saída pendente correspondente (como
+        a aprovação faria), para hoje por padrão, e devolve (sol_id, saida_id)."""
+        from app.core.clock import school_now
+        dia = dia or school_now().strftime('%Y-%m-%d')
+        with self.get_db() as c:
+            sol = c.execute(
+                """INSERT INTO solicitacoes_saida
+                   (responsavel_id,aluno_id,data_solicitada,horario_solicitado,motivo,
+                    tipo_saida,acompanhante,status)
+                   VALUES (%s,%s,%s,'12:00','Consulta','acompanhado','Resp','aprovado')
+                   RETURNING id""",
+                (pid, sid, dia)).fetchone()['id']
+            saida = c.execute(
+                """INSERT INTO saidas
+                   (aluno,data_saida,horario,motivo,responsavel_escola,tipo_saida,
+                    acompanhante,status,solicitacao_id)
+                   VALUES (%s,%s,'12:00','Consulta','sec','acompanhado','Resp','pendente',%s)
+                   RETURNING id""",
+                (sid, dia, sol)).fetchone()['id']
+        return sol, saida
+
+    def test_fluxo_liberacao_bloqueada_apos_vinculo_removido(self):
+        """Vínculo removido APÓS a aprovação (sem passar pelo bloqueio): a portaria
+        não pode mais liberar — a saída é marcada como não realizada."""
+        admin_u = self.mk_admin(); sid = self.mk_student(); pid = self.mk_parent('p@x.test')
+        self.link(pid, sid)
+        _, saida = self._saida_pendente_de_pedido(pid, sid)
+        with self.get_db() as c:   # ex.: reconciliação com o cadastro escolar
+            c.execute("DELETE FROM vinculos_pais_alunos WHERE responsavel_id=%s AND aluno_id=%s", (pid, sid))
+        admin = self.login(admin_u)
+        admin.post(f'/concluir_saida/{saida}', data={'csrf_token': self.csrf(admin, '/saidas')})
+        with self.get_db() as c:
+            st = c.execute("SELECT status FROM saidas WHERE id=%s", (saida,)).fetchone()['status']
+        self.assertNotEqual(st, 'concluida')   # não liberou
+        self.assertEqual(st, 'nao_realizada')  # barreira final marcou como não realizada
+
+    def test_fluxo_liberacao_ok_com_vinculo_ativo(self):
+        """Controle: com vínculo ativo e conta aprovada, a liberação conclui."""
+        admin_u = self.mk_admin(); sid = self.mk_student(); pid = self.mk_parent('p@x.test')
+        self.link(pid, sid)
+        _, saida = self._saida_pendente_de_pedido(pid, sid)
+        admin = self.login(admin_u)
+        admin.post(f'/concluir_saida/{saida}', data={'csrf_token': self.csrf(admin, '/saidas')})
+        with self.get_db() as c:
+            st = c.execute("SELECT status FROM saidas WHERE id=%s", (saida,)).fetchone()['status']
+        self.assertEqual(st, 'concluida')
+
+    def test_fluxo_liberacao_direta_da_equipe_nao_depende_de_vinculo(self):
+        """Saída registrada direto pela equipe (sem solicitacao_id) não tem vínculo
+        de responsável e deve liberar normalmente."""
+        from app.core.clock import school_now
+        admin_u = self.mk_admin(); sid = self.mk_student()
+        hoje = school_now().strftime('%Y-%m-%d')
+        with self.get_db() as c:
+            saida = c.execute(
+                """INSERT INTO saidas
+                   (aluno,data_saida,horario,motivo,responsavel_escola,tipo_saida,acompanhante,status)
+                   VALUES (%s,%s,'12:00','Retirada','sec','sozinho',NULL,'pendente')
+                   RETURNING id""", (sid, hoje)).fetchone()['id']
+        admin = self.login(admin_u)
+        admin.post(f'/concluir_saida/{saida}', data={'csrf_token': self.csrf(admin, '/saidas')})
+        with self.get_db() as c:
+            st = c.execute("SELECT status FROM saidas WHERE id=%s", (saida,)).fetchone()['status']
+        self.assertEqual(st, 'concluida')
+
 
 if __name__ == '__main__':
     unittest.main()
