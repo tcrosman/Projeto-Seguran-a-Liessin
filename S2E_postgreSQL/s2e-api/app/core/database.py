@@ -1,15 +1,17 @@
 import psycopg2
 import psycopg2.extras
+import psycopg2.pool
+import os
+import threading
 from contextlib import contextmanager
 from urllib.parse import urlparse, unquote
-import os
 from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parents[2] / '.env')
 
 
-def _get_connection():
+def _conn_kwargs():
     url = os.getenv('DATABASE_URL', '')
     if not url:
         raise RuntimeError("DATABASE_URL não configurada no .env")
@@ -20,14 +22,67 @@ def _get_connection():
         and p.hostname in {'localhost', '127.0.0.1', '::1'}
     ):
         raise RuntimeError('DATABASE_SSLMODE alternativo permitido somente em teste local')
-    return psycopg2.connect(
+    return dict(
         host=p.hostname,
         port=p.port or 5432,
         dbname=unquote(p.path.lstrip('/')),
         user=unquote(p.username) if p.username else None,
         password=unquote(p.password) if p.password else None,
-        sslmode=sslmode
+        sslmode=sslmode,
     )
+
+
+def _get_connection():
+    return psycopg2.connect(**_conn_kwargs())
+
+
+# N13: pool de conexões. Antes, cada consulta abria (e fechava) uma conexão nova
+# — um handshake TCP/TLS por requisição. O pool reaproveita conexões.
+_pool = None
+_pool_pid = None
+_pool_lock = threading.Lock()
+
+
+def _pool_size():
+    """Máximo de conexões no pool. DB_POOL_SIZE=0 desliga o pool (volta a abrir
+    uma conexão por chamada). Valor inválido cai no padrão."""
+    try:
+        return int(os.getenv('DB_POOL_SIZE', '5'))
+    except ValueError:
+        return 5
+
+
+def _get_pool():
+    """Pool por processo, criado sob demanda. É recriado quando o PID muda: o
+    gunicorn faz fork dos workers e conexões de banco não podem ser herdadas
+    entre processos (o pool herdado é abandonado, nunca fechado aqui, pois seus
+    sockets pertencem ao processo pai)."""
+    global _pool, _pool_pid
+    if _pool_size() <= 0:
+        return None
+    pid = os.getpid()
+    if _pool is not None and _pool_pid == pid:
+        return _pool
+    with _pool_lock:
+        if _pool is not None and _pool_pid == pid:
+            return _pool
+        _pool = psycopg2.pool.ThreadedConnectionPool(1, _pool_size(), **_conn_kwargs())
+        _pool_pid = pid
+        return _pool
+
+
+def _reset_pool_for_tests():
+    """Fecha e esquece o pool atual. Usado só em teste, ao alternar DB_POOL_SIZE;
+    nunca é chamado em produção."""
+    global _pool, _pool_pid
+    with _pool_lock:
+        if _pool is not None:
+            try:
+                _pool.closeall()
+            except Exception:
+                pass
+        _pool = None
+        _pool_pid = None
 
 
 class _PgConn:
@@ -53,17 +108,47 @@ class _PgConn:
 
 @contextmanager
 def get_db():
-    """Context manager para conexão com banco de dados PostgreSQL."""
-    raw = _get_connection()
+    """Context manager para conexão com banco de dados PostgreSQL.
+
+    N13: pega uma conexão do pool do processo e a devolve ao fim do bloco. Se o
+    pool estiver esgotado (rajada acima de DB_POOL_SIZE), abre uma conexão avulsa
+    em vez de falhar — degrada para o comportamento antigo sob carga, sem travar.
+    Uma conexão que quebrou (fechada ou com rollback falho) é descartada, nunca
+    reciclada.
+    """
+    pool = _get_pool()
+    raw = None
+    from_pool = False
+    if pool is not None:
+        try:
+            raw = pool.getconn()
+            if raw.closed:                 # conexão morta no pool: descarta
+                pool.putconn(raw, close=True)
+                raw = None
+        except psycopg2.pool.PoolError:
+            raw = None                     # pool esgotado -> conexão avulsa
+        else:
+            from_pool = raw is not None
+    if raw is None:
+        raw = _get_connection()
+        from_pool = False
+
     conn = _PgConn(raw)
+    broken = False
     try:
         yield conn
         raw.commit()
     except Exception:
-        raw.rollback()
+        try:
+            raw.rollback()
+        except Exception:
+            broken = True                  # conexão inutilizável
         raise
     finally:
-        raw.close()
+        if from_pool:
+            pool.putconn(raw, close=bool(broken or raw.closed))
+        else:
+            raw.close()
 
 
 def _col_exists(conn, table, column):

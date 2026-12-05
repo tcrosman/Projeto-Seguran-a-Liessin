@@ -6,12 +6,12 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **61 testes passam** (29 originais + 32 novos), sem
+- **Estado dos testes:** **62 testes passam** (29 originais + 33 novos), sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
-- **Achados corrigidos:** 16 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
-  N10, N11, N12, N14, N15, N16, N17) **+ ProxyFix (item J)**, que liga o limite
-  por IP real do N7 quando o app roda atrás de um proxy reverso.
+- **Achados corrigidos:** 17 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
+  N10, N11, N12, N13, N14, N15, N16, N17) **+ ProxyFix (item J)**, que liga o
+  limite por IP real do N7 quando o app roda atrás de um proxy reverso.
 - **Arquivo de testes novo:** `s2e-api/tests/test_achados_seguranca.py`.
 
 > Os 18 achados foram numerados N1–N18 na revisão do código. Este README cobre o
@@ -316,6 +316,31 @@ N7 passa a valer.
 **Testes:** `test_proxyfix_usa_ip_real_quando_confia_no_proxy`,
 `test_proxyfix_ignora_forwarded_sem_proxy_confiavel`.
 
+### N13 — Uma conexão nova ao banco por consulta (sem pool) *(gravidade: baixa/desempenho)*
+
+**Problema:** cada `get_db()` abria e fechava uma conexão PostgreSQL nova — um
+handshake TCP/TLS por consulta. Sob carga, isso adiciona latência e pressiona o
+limite de conexões do banco.
+
+**Correção:** `get_db()` passa a usar um **pool de conexões por processo**
+(`ThreadedConnectionPool`), reaproveitando conexões entre requisições. Detalhes:
+
+- **Por processo e à prova de `fork`:** o pool é criado sob demanda e recriado
+  quando o PID muda, porque o gunicorn faz `fork` dos workers e conexões não
+  podem ser herdadas entre processos.
+- **Nunca trava nem derruba sob rajada:** se o pool esgota (mais requisições
+  simultâneas que `DB_POOL_SIZE`), abre uma conexão avulsa em vez de falhar —
+  degrada para o comportamento antigo e volta ao pool quando a carga cede.
+- **Conexão quebrada é descartada**, não reciclada (fechada ou com `rollback`
+  falho), evitando propagar uma conexão morta para a próxima requisição.
+- **Ajustável / desligável:** `DB_POOL_SIZE` (padrão `5`) define o máximo;
+  `DB_POOL_SIZE=0` desliga o pool e volta a abrir uma conexão por chamada.
+
+**Arquivos:** `app/core/database.py`.
+**Teste:** `test_n13_pool_reutiliza_conexao` (com pool, chamadas sequenciais
+reaproveitam o mesmo backend — `pg_backend_pid()` igual; com `DB_POOL_SIZE=0`,
+cada chamada abre uma conexão nova).
+
 ---
 
 ## O que falta
@@ -323,19 +348,21 @@ N7 passa a valer.
 ### Correções de código
 
 > **Todas as correções de código foram feitas** (N1, N2, N4, N5, N6, N7, N8, N9,
-> N10, N11, N12, N14, N15, N16, N17 — 16/18). Para N11 e N12 foi aplicado o padrão
-> mais restritivo; a escola pode afrouxar depois, num único ponto do código. O que
-> resta depende de infraestrutura/plataforma ou de decisão da escola (abaixo).
+> N10, N11, N12, N13, N14, N15, N16, N17 — 17/18). Para N11 e N12 foi aplicado o
+> padrão mais restritivo; a escola pode afrouxar depois, num único ponto do
+> código. O que resta depende de infraestrutura/plataforma ou de decisão da
+> escola (abaixo).
 
 ### Depende de infraestrutura (itens I/J do plano)
 
 | Achado | O que é | Dependência |
 | --- | --- | --- |
 | **N3** | No modo `sql`, o banco escolar é consultado a cada requisição do pai (inclusive cada foto) | Cache/janela de reconfirmação; só pesa quando o modo `sql` for ativado. |
-| **N13** | Uma conexão nova ao banco por consulta (sem pool) | Pool de conexões (PgBouncer ou `ThreadedConnectionPool`). |
 
-> O **ProxyFix (item J)** já foi feito em código (ver seção acima); falta apenas o
-> ajuste de implantação: definir `TRUST_PROXY_HOPS` conforme a topologia do proxy.
+> Já feitos em código, faltando só o ajuste de implantação: o **ProxyFix (item J)**
+> — definir `TRUST_PROXY_HOPS` conforme a topologia do proxy — e o **pool do N13**
+> — ajustar `DB_POOL_SIZE` à carga e ao limite de conexões do PostgreSQL (e, se um
+> dia houver muitos workers, considerar um PgBouncer à frente).
 
 ### Complementos de infraestrutura dos itens já corrigidos
 

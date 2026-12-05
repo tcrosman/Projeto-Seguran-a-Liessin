@@ -643,6 +643,35 @@ class AchadosDbTests(unittest.TestCase):
             codigo = ''.join(l.split('#', 1)[0] for l in f)
         self.assertNotIn('0.0.0.0', codigo)
 
+    # ----- N13 (pool de conexões) -----
+    def _backend_pid(self):
+        """Backend PID do servidor: único por conexão física; se duas chamadas
+        devolvem o mesmo, a conexão foi reaproveitada."""
+        with self.get_db() as c:
+            return c.execute("SELECT pg_backend_pid() AS pid").fetchone()['pid']
+
+    def test_n13_pool_reutiliza_conexao(self):
+        import app.core.database as db
+        # No código original não há pool nem este helper; vira no-op para que o
+        # teste chegue à asserção de comportamento (que então falha: sem reuso).
+        reset = getattr(db, '_reset_pool_for_tests', lambda: None)
+        prev = os.environ.get('DB_POOL_SIZE')
+        try:
+            # com pool: chamadas sequenciais reaproveitam o mesmo backend
+            os.environ['DB_POOL_SIZE'] = '3'
+            reset()
+            self.assertEqual(self._backend_pid(), self._backend_pid())
+            # sem pool (DB_POOL_SIZE=0): cada chamada abre uma conexão nova
+            os.environ['DB_POOL_SIZE'] = '0'
+            reset()
+            self.assertNotEqual(self._backend_pid(), self._backend_pid())
+        finally:
+            if prev is None:
+                os.environ.pop('DB_POOL_SIZE', None)
+            else:
+                os.environ['DB_POOL_SIZE'] = prev
+            reset()   # deixa o pool limpo para os demais testes
+
 
 if __name__ == '__main__':
     unittest.main()
