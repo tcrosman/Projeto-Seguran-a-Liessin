@@ -56,7 +56,7 @@ def create_app():
     os.makedirs(os.path.join(app.config['UPLOAD_FOLDER'], 'photos'), exist_ok=True)
     os.makedirs(os.path.join(app.config['UPLOAD_FOLDER'], 'documents'), exist_ok=True)
     os.makedirs('logs', exist_ok=True)
-    
+
     # LGPD Art. 46 (💻 App obligation) — CSRF protection on all state-changing forms
     csrf = CSRFProtect(app)
     app.extensions['csrf_protect'] = csrf  # stored so REST API can self-exempt
@@ -88,7 +88,7 @@ def create_app():
 
     @app.before_request
     def enforce_session_timeout():
-        if not any(key in session for key in ('user_id', 'pai_id', 'pai_temp_id')):
+        if not any(key in session for key in ('user_id', 'pai_id', 'pai_temp_id', 'staff_temp_id')):
             return
         session.permanent = True
         last_seen = session.get('last_seen')
@@ -103,6 +103,7 @@ def create_app():
     @app.after_request
     def prevent_authenticated_page_caching(response):
         if ('user_id' in session or 'pai_id' in session or 'pai_temp_id' in session
+                or 'staff_temp_id' in session
                 or request.path.startswith(('/resetar_senha/', '/pais/resetar_senha/'))):
             response.headers['Cache-Control'] = 'no-store, private'
             response.headers['Pragma'] = 'no-cache'

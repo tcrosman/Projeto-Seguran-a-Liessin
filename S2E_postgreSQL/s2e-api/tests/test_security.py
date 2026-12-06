@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -24,6 +25,7 @@ from app.core.validators import validar_agendamento, validar_upload_documento, v
 from app.services.school_directory import SchoolDirectoryError, _query
 from app.services import school_sync
 from app.services.school_sync import _demo_allowed
+import app.core.database as database
 
 
 class Cursor:
@@ -418,6 +420,9 @@ class SecurityTests(unittest.TestCase):
                 and "WHERE id = %s AND status = 'aguardando'" in sql
                 for sql, _ in flow.actions
             ))
+            audits = [params for sql, params in flow.actions if 'INSERT INTO auditoria' in sql]
+            self.assertEqual([params[1] for params in audits],
+                             ['APROVOU_SOLICITACAO', 'REJEITOU_SOLICITACAO'])
         self.assertEqual(self.client.post('/concluir_saida/1', data={'csrf_token': csrf}).status_code, 403)
 
     def test_guard_releases_a_pending_exit(self):
@@ -434,6 +439,22 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(response.location, '/saidas')
         self.assertTrue(any("status = 'concluida'" in sql for sql, _ in flow.actions))
         self.assertEqual(self.client.post('/admin/solicitacoes/12/aprovar', data={'csrf_token': csrf}).status_code, 403)
+
+    def test_pool_saturation_does_not_open_overflow_connection(self):
+        class PoolThatMustNotBeUsed:
+            def getconn(self):
+                raise AssertionError('getconn não deve ser chamado sem vaga no pool')
+
+        slots = threading.BoundedSemaphore(1)
+        self.assertTrue(slots.acquire(blocking=False))
+        with patch.object(database, '_get_pool', return_value=PoolThatMustNotBeUsed()), \
+                patch.object(database, '_pool_slots', slots), \
+                patch.object(database, '_pool_timeout', return_value=0.01), \
+                patch.object(database, '_get_connection') as overflow:
+            with self.assertRaises(database.psycopg2.OperationalError):
+                with database.get_db():
+                    pass
+            overflow.assert_not_called()
 
 
 if __name__ == '__main__':

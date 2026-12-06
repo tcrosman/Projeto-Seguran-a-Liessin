@@ -40,6 +40,7 @@ def _get_connection():
 # — um handshake TCP/TLS por requisição. O pool reaproveita conexões.
 _pool = None
 _pool_pid = None
+_pool_slots = None
 _pool_lock = threading.Lock()
 
 
@@ -52,12 +53,21 @@ def _pool_size():
         return 5
 
 
+def _pool_timeout():
+    """Tempo máximo para aguardar uma conexão disponível no pool."""
+    try:
+        value = float(os.getenv('DB_POOL_TIMEOUT_SECONDS', '5'))
+    except ValueError:
+        return 5.0
+    return max(0.1, value)
+
+
 def _get_pool():
     """Pool por processo, criado sob demanda. É recriado quando o PID muda: o
     gunicorn faz fork dos workers e conexões de banco não podem ser herdadas
     entre processos (o pool herdado é abandonado, nunca fechado aqui, pois seus
     sockets pertencem ao processo pai)."""
-    global _pool, _pool_pid
+    global _pool, _pool_pid, _pool_slots
     if _pool_size() <= 0:
         return None
     pid = os.getpid()
@@ -66,7 +76,9 @@ def _get_pool():
     with _pool_lock:
         if _pool is not None and _pool_pid == pid:
             return _pool
-        _pool = psycopg2.pool.ThreadedConnectionPool(1, _pool_size(), **_conn_kwargs())
+        size = _pool_size()
+        _pool = psycopg2.pool.ThreadedConnectionPool(1, size, **_conn_kwargs())
+        _pool_slots = threading.BoundedSemaphore(size)
         _pool_pid = pid
         return _pool
 
@@ -74,7 +86,7 @@ def _get_pool():
 def _reset_pool_for_tests():
     """Fecha e esquece o pool atual. Usado só em teste, ao alternar DB_POOL_SIZE;
     nunca é chamado em produção."""
-    global _pool, _pool_pid
+    global _pool, _pool_pid, _pool_slots
     with _pool_lock:
         if _pool is not None:
             try:
@@ -83,6 +95,7 @@ def _reset_pool_for_tests():
                 pass
         _pool = None
         _pool_pid = None
+        _pool_slots = None
 
 
 class _PgConn:
@@ -111,25 +124,35 @@ def get_db():
     """Context manager para conexão com banco de dados PostgreSQL.
 
     N13: pega uma conexão do pool do processo e a devolve ao fim do bloco. Se o
-    pool estiver esgotado (rajada acima de DB_POOL_SIZE), abre uma conexão avulsa
-    em vez de falhar — degrada para o comportamento antigo sob carga, sem travar.
+    pool estiver esgotado, aguarda por DB_POOL_TIMEOUT_SECONDS e falha de forma
+    controlada. Nunca abre conexões extras além de DB_POOL_SIZE.
     Uma conexão que quebrou (fechada ou com rollback falho) é descartada, nunca
     reciclada.
     """
     pool = _get_pool()
     raw = None
     from_pool = False
+    slot_acquired = False
     if pool is not None:
+        slots = _pool_slots
+        slot_acquired = slots.acquire(timeout=_pool_timeout())
+        if not slot_acquired:
+            raise psycopg2.OperationalError('Tempo esgotado aguardando conexão do banco')
         try:
             raw = pool.getconn()
             if raw.closed:                 # conexão morta no pool: descarta
                 pool.putconn(raw, close=True)
-                raw = None
-        except psycopg2.pool.PoolError:
-            raw = None                     # pool esgotado -> conexão avulsa
+                raw = pool.getconn()
+        except Exception:
+            slots.release()
+            slot_acquired = False
+            raise
         else:
             from_pool = raw is not None
     if raw is None:
+        if slot_acquired:
+            _pool_slots.release()
+            slot_acquired = False
         raw = _get_connection()
         from_pool = False
 
@@ -146,7 +169,11 @@ def get_db():
         raise
     finally:
         if from_pool:
-            pool.putconn(raw, close=bool(broken or raw.closed))
+            try:
+                pool.putconn(raw, close=bool(broken or raw.closed))
+            finally:
+                if slot_acquired:
+                    _pool_slots.release()
         else:
             raw.close()
 

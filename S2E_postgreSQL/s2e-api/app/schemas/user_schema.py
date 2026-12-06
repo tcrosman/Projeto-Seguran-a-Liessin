@@ -35,7 +35,7 @@ class UserSchema:
         """Valida dados de um usuário"""
         errors = []
         validated = {}
-        
+
         # Username
         username = data.get('username', '').strip()
         if not is_update or username:
@@ -47,7 +47,7 @@ class UserSchema:
                 errors.append('Nome de usuário deve conter apenas letras, números e underscore')
             else:
                 validated['username'] = username
-        
+
         # Senha
         password = data.get('password', '')
         if not is_update or password:
@@ -59,14 +59,14 @@ class UserSchema:
                     errors.append(err)
                 else:
                     validated['password'] = password
-        
+
         # Role — LGPD Art. 46 (💻 App obligation): vigia is a restricted role for guards
         role = data.get('role', 'basico')
         if role not in ['admin', 'basico', 'vigia']:
             errors.append('Tipo deve ser "admin", "basico" ou "vigia"')
         else:
             validated['role'] = role
-        
+
         # Email
         email = data.get('email', '').strip().lower()
         if email:
@@ -76,12 +76,12 @@ class UserSchema:
                 validated['email'] = email
         else:
             validated['email'] = ''
-        
+
         if errors:
             return False, '; '.join(errors), {}
-        
+
         return True, None, validated
-    
+
     @staticmethod
     def validate_password_reset(new_password: str, confirm_password: str) -> tuple[bool, Optional[str]]:
         """Valida redefinição de senha"""
@@ -93,7 +93,7 @@ class UserSchema:
             return False, 'As senhas não coincidem'
 
         return True, None
-    
+
     @staticmethod
     def serialize(user: dict, include_email: bool = True) -> dict:
         """Serializa um usuário para JSON (sem senha)"""
@@ -102,12 +102,12 @@ class UserSchema:
             'username': user.get('username'),
             'role': user.get('role')
         }
-        
+
         if include_email:
             result['email'] = user.get('email')
-        
+
         return result
-    
+
     @staticmethod
     def serialize_list(users: list, include_email: bool = True) -> list:
         """Serializa uma lista de usuários"""

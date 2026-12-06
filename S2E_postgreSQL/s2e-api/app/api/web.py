@@ -18,24 +18,24 @@ from html import escape
 
 def register_routes(app):
     """Registra todas as rotas web"""
-    
-    
+
+
     # ==================== ARQUIVOS ESTÁTICOS ====================
     @app.route('/static/css/style.css')
     def serve_css():
         static_folder = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'static')
         return send_from_directory(os.path.join(static_folder, 'css'), 'style.css')
-    
+
     @app.route('/static/images/<path:filename>')
     def serve_images(filename):
         static_folder = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'static')
         return send_from_directory(os.path.join(static_folder, 'images'), filename)
-    
+
     # ==================== AUTENTICAÇÃO ====================
     @app.route("/", methods=["GET", "POST"])
     def login():
         ip = request.remote_addr
-        
+
         if request.method == "POST":
             username = request.form.get("u", "").strip()
             senha = request.form.get("s", "")
@@ -210,7 +210,7 @@ def register_routes(app):
         return render_template("dashboard/home.html",
                                solicitacoes_pendentes=solicitacoes_pendentes,
                                responsaveis_pendentes=responsaveis_pendentes)
-    
+
     @app.route("/logout", methods=["POST"])
     def logout():
         log_operacao(session.get('username', 'desconhecido'), "LOGOUT", "", ip=request.remote_addr)
@@ -223,7 +223,7 @@ def register_routes(app):
                 conn.execute("UPDATE usuarios SET auth_version = auth_version + 1 WHERE id = %s", (uid,))
         session.clear()
         return redirect("/")
-    
+
     @app.route("/esqueci_senha", methods=["GET", "POST"])
     def esqueci_senha():
         from app.core.mailer import enviar_email
@@ -273,13 +273,13 @@ def register_routes(app):
 
             mensagem = "Se este email estiver cadastrado, você receberá um link em breve."
         return render_template("auth/forgot.html", mensagem=mensagem)
-    
+
     @app.route("/resetar_senha/<token>", methods=["GET", "POST"])
     def resetar_senha(token):
         from datetime import datetime
         erro = ""
         user_id = None
-        
+
         with get_db() as conn:
             registro = conn.execute(
                 "SELECT user_id, expires_at FROM reset_tokens WHERE token IN (%s, %s)",
@@ -316,9 +316,9 @@ def register_routes(app):
                         conn.execute("DELETE FROM reset_tokens WHERE token IN (%s, %s)", (digest_token(token), token))
                         return redirect("/?resetado=1")
                 erro = "Link inválido ou expirado. Solicite um novo."
-        
+
         return render_template("auth/reset.html", erro=erro, token=token if user_id else None)
-    
+
     # ==================== ALUNOS ====================
     @app.route("/cadastro_aluno")
     @login_required
@@ -355,7 +355,7 @@ def register_routes(app):
             for (serie, turma), membros in groupby(alunos, key=lambda a: (a['serie'], a['turma']))
         ]
         return render_template("students/list_of_students.html", grupos=grupos, busca=busca, series=Config.SERIES)
-    
+
     @app.route("/editar_aluno/<int:id_aluno>", methods=["GET", "POST"])
     @admin_required
     def editar_aluno(id_aluno):
@@ -398,9 +398,9 @@ def register_routes(app):
                     ))
                     flash("Aluno atualizado!", "success")
                     return redirect(f"/historico_aluno/{id_aluno}")
-            
+
             return render_template("students/edit_students.html", aluno=dict(aluno), series=Config.SERIES)
-    
+
     @app.route("/deletar_aluno/<int:id_aluno>", methods=["POST"])
     @admin_required
     def deletar_aluno(id_aluno):
@@ -418,11 +418,11 @@ def register_routes(app):
                 return redirect("/cadastro_aluno")
 
             conn.execute("DELETE FROM alunos WHERE id = %s", (id_aluno,))
-        
+
         log_operacao(session.get('username'), "EXCLUIU ALUNO", f"ID: {id_aluno}")
         flash("Aluno removido!", "success")
         return redirect("/cadastro_aluno")
-    
+
     @app.route("/historico_aluno/<int:id_aluno>")
     @login_required
     def historico_aluno(id_aluno):
@@ -444,15 +444,15 @@ def register_routes(app):
                 WHERE aluno = %s
                 ORDER BY data_saida DESC, horario DESC
             """, (id_aluno,)).fetchall()
-        
+
         return render_template("students/history_students.html", aluno=dict(aluno), historico=[dict(h) for h in historico])
-    
+
     @app.route("/historico", methods=["GET"])
     @login_required
     def historico_geral():
         nome = request.args.get("nome", "").strip()
         resultados = []
-        
+
         if nome:
             with get_db() as conn:
                 expirar_saidas_nao_liberadas(conn)
@@ -465,15 +465,15 @@ def register_routes(app):
                     ORDER BY s.data_saida DESC, s.horario DESC
                 """, (f'%{nome}%',)).fetchall()
                 resultados = [dict(row) for row in rows]
-        
+
         return render_template("departures/history_of_departures.html", resultados=resultados, nome=nome)
-    
+
     # ==================== SAÍDAS ====================
     @app.route("/registrar_saida", methods=["GET", "POST"])
     @admin_required
     def registrar_saida():
         aluno_pre_selecionado = request.args.get("aluno_id")
-        
+
         if request.method == "POST":
             with get_db() as conn:
                 aluno_id = request.form.get("aluno_id")
@@ -483,7 +483,7 @@ def register_routes(app):
                 responsavel_escola = request.form.get("responsavel_escola")
                 tipo_saida = request.form.get("tipo_saida")
                 acompanhante = request.form.get("acompanhante") if tipo_saida == 'acompanhado' else None
-                
+
                 if (not aluno_id or not aluno_id.isdecimal() or not motivo or not responsavel_escola
                         or tipo_saida not in ('sozinho', 'acompanhado')
                         or (tipo_saida == 'acompanhado' and not acompanhante)):
@@ -530,15 +530,15 @@ def register_routes(app):
                         log_operacao(session.get('username'), "REGISTROU SAÍDA", f"Aluno ID: {aluno_id}")
                         flash("Saída registrada!", "success")
                         return redirect("/saidas")
-        
+
         with get_db() as conn:
             alunos = conn.execute("SELECT id, nome, serie, turma FROM alunos ORDER BY nome").fetchall()
-        
-        return render_template("departures/register.html", 
+
+        return render_template("departures/register.html",
                                alunos=[dict(a) for a in alunos],
                                aluno_selecionado=aluno_pre_selecionado,
                                today=school_now().strftime("%Y-%m-%d"))
-    
+
     @app.route("/saidas")
     @login_required
     def lista_saidas():
@@ -546,7 +546,7 @@ def register_routes(app):
         if session.get('role') == 'vigia':
             data_selecionada = school_now().strftime("%Y-%m-%d")
         busca = request.args.get("busca", "").strip()
-        
+
         with get_db() as conn:
             # Marca como não realizadas as saídas aprovadas cujo dia já passou sem liberação
             expirar_saidas_nao_liberadas(conn)
@@ -572,9 +572,9 @@ def register_routes(app):
                     WHERE s.data_saida = %s""" + status_clause + """
                     ORDER BY s.horario ASC
                 """, (data_selecionada,)).fetchall()
-            
+
             saidas = [dict(row) for row in rows]
-        
+
         pendentes = [s for s in saidas if s['status'] == 'pendente']
         concluidas = [s for s in saidas if s['status'] == 'concluida']
         nao_realizadas = [s for s in saidas if s['status'] == 'nao_realizada']
@@ -585,7 +585,7 @@ def register_routes(app):
                                nao_realizadas=nao_realizadas,
                                data_selecionada=data_selecionada,
                                busca=busca)
-    
+
     @app.route("/editar_saida/<int:id_saida>", methods=["GET", "POST"])
     @admin_required
     def editar_saida(id_saida):
@@ -648,13 +648,14 @@ def register_routes(app):
                           dados_antigos={'horario': atual['horario'], 'motivo': atual['motivo'],
                                          'tipo_saida': atual['tipo_saida'], 'acompanhante': atual['acompanhante']},
                           dados_novos={'horario': horario, 'motivo': motivo,
-                                       'tipo_saida': tipo_saida, 'acompanhante': acompanhante})
+                                       'tipo_saida': tipo_saida, 'acompanhante': acompanhante},
+                          conn=conn)
                 log_operacao(session.get('username'), "EDITOU SAÍDA", f"ID Saída: {id_saida}", ip=request.remote_addr)
                 flash("Saída atualizada!", "success")
                 return redirect("/saidas")
 
             return render_template("departures/edit_exits.html", saida=dict(saida))
-    
+
     @app.route("/concluir_saida/<int:id_saida>", methods=["POST"])
     @release_required
     def concluir_saida(id_saida):
@@ -692,7 +693,7 @@ def register_routes(app):
                     conn.execute("UPDATE saidas SET status = 'nao_realizada' WHERE id = %s", (id_saida,))
                     registrar_evento(session.get('username'), 'LIBERACAO_BLOQUEADA',
                                      f"saida={id_saida} aluno={saida['aluno_id']} vinculo/conta invalidos",
-                                     ip=request.remote_addr)
+                                     ip=request.remote_addr, conn=conn)
                     flash("Liberação bloqueada: o vínculo do responsável com este aluno não está "
                           "mais ativo. Confira com a secretaria antes de liberar.", "error")
                     return redirect("/saidas")
@@ -734,7 +735,7 @@ def register_routes(app):
         log_operacao(session.get('username'), "CONCLUIU SAÍDA", f"ID Saída: {id_saida}")
         flash("Saída autorizada!", "success")
         return redirect("/saidas")
-    
+
     # ==================== ADMIN ====================
 
     @app.route("/cadastro_massa", methods=["GET", "POST"])
@@ -775,7 +776,7 @@ def register_routes(app):
                     # numérica (5) vira "5.0".
                     df = pd.read_excel(arquivo, dtype=str, keep_default_na=False)
                     df.columns = df.columns.str.lower().str.strip()
-                    
+
                     erros = []
                     rows = []
                     for i, linha in df.iterrows():
@@ -795,7 +796,7 @@ def register_routes(app):
                                 str(linha.get("saida_sex", "")).strip(),
                                 str(linha.get("responsaveis", "")).strip()
                             ))
-                    
+
                     if erros:
                         series_str = ", ".join(Config.SERIES)
                         mensagem_erro = "Série não reconhecida nas seguintes linhas:\n" + "\n".join(erros) + f"\n\nValores aceitos: {series_str}"
@@ -818,7 +819,7 @@ def register_routes(app):
                             nome_sem_ext = Path(nome_arquivo).stem
                             nome_normalizado = normalizar_nome_para_foto(nome_sem_ext)
                             foto_map[nome_normalizado] = (foto_file.read(), ext)
-                        
+
                         upload_folder = app.config.get('UPLOAD_FOLDER', 'storage')
                         from app.core.normalize import normalizar_nome_para_foto
                         from collections import Counter
@@ -878,10 +879,10 @@ def register_routes(app):
                             msg += f" {fotos_ambiguas} foto(s) não atribuída(s) por nomes repetidos."
                         flash(msg, "success")
                         return redirect("/cadastro_aluno")
-                        
+
                 except Exception:
                     mensagem_erro = "Não foi possível processar a planilha. Confira o formato e tente novamente."
-            
+
             else:
                 # Cadastro individual
                 nome = request.form.get("nome", "").strip()
@@ -935,7 +936,7 @@ def register_routes(app):
                     log_operacao(session.get('username'), "CADASTROU ALUNO", f"Nome: {nome}")
                     flash(f"Aluno {nome} cadastrado com sucesso!", "success")
                     return redirect("/cadastro_aluno")
-        
+
         return render_template("students/bulk.html", erro=mensagem_erro, series=Config.SERIES, horarios_padrao=horarios_padrao)
 
     @app.route("/configuracoes")
@@ -961,7 +962,7 @@ def register_routes(app):
     def gerenciar_usuarios():
         from app.repositories.user_repo import UserRepository
         repo = UserRepository()
-        
+
         if request.method == "POST":
             from app.schemas.user_schema import UserSchema
             data = {
@@ -975,40 +976,59 @@ def register_routes(app):
                 flash(err, "error")
             else:
                 try:
-                    repo.create(validated)
-                    registrar_evento(session.get('username'), 'CRIOU_USUARIO',
-                                     f"username={validated['username']} role={validated['role']}",
-                                     ip=request.remote_addr)
+                    with get_db() as conn:
+                        conn.execute("""
+                            INSERT INTO usuarios (username, password, role, email)
+                            VALUES (%s, %s, %s, %s)
+                        """, (
+                            validated['username'],
+                            generate_password_hash(validated['password'], method='pbkdf2:sha256'),
+                            validated['role'],
+                            validated.get('email', '').lower(),
+                        ))
+                        registrar_evento(
+                            session.get('username'), 'CRIOU_USUARIO',
+                            f"username={validated['username']} role={validated['role']}",
+                            ip=request.remote_addr, conn=conn,
+                        )
                     flash(f"Usuário {validated['username']} criado!", "success")
                 except Exception:
                     flash("Não foi possível criar o usuário. Confira os dados e tente novamente.", "error")
             return redirect("/novo")
-        
+
         usuarios = repo.get_all_without_passwords()
         return render_template("admin/users.html", usuarios=usuarios)
-    
+
     @app.route("/deletar_usuario/<int:id_usuario>", methods=["POST"])
     @admin_required
     def deletar_usuario(id_usuario):
-        from app.repositories.user_repo import UserRepository
-        repo = UserRepository()
-        
         if id_usuario == session.get('user_id'):
             flash("Você não pode deletar seu próprio usuário!", "error")
             return redirect("/novo")
-        
-        user = repo.get_by_id(id_usuario)
-        if user and user['role'] == 'admin':
-            admin_count = repo.get_admin_count_excluding(id_usuario)
-            if admin_count == 0:
-                flash("Não pode deletar o último administrador!", "error")
+
+        with get_db() as conn:
+            # Serializa exclusões/alterações da equipe administrativa. Sem a trava,
+            # duas requisições poderiam excluir simultaneamente os dois últimos admins.
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (90210417,))
+            user = conn.execute(
+                "SELECT id, role FROM usuarios WHERE id = %s FOR UPDATE", (id_usuario,)
+            ).fetchone()
+            if not user:
+                flash("Usuário não encontrado.", "error")
                 return redirect("/novo")
-        
-        repo.delete(id_usuario)
-        registrar_evento(session.get('username'), 'EXCLUIU_USUARIO', f"id={id_usuario}", ip=request.remote_addr)
+            if user['role'] == 'admin':
+                admin_count = conn.execute(
+                    "SELECT COUNT(*) AS total FROM usuarios WHERE role = 'admin'"
+                ).fetchone()['total']
+                if admin_count <= 1:
+                    flash("Não pode deletar o último administrador!", "error")
+                    return redirect("/novo")
+            conn.execute("DELETE FROM usuarios WHERE id = %s", (id_usuario,))
+            registrar_evento(session.get('username'), 'EXCLUIU_USUARIO',
+                             f"id={id_usuario}", ip=request.remote_addr, conn=conn)
         flash("Usuário deletado!", "success")
         return redirect("/novo")
-    
+
     @app.route("/configurar_horarios", methods=["GET", "POST"])
     @admin_required
     def configurar_horarios():
@@ -1031,13 +1051,14 @@ def register_routes(app):
                             saida_qui = EXCLUDED.saida_qui,
                             saida_sex = EXCLUDED.saida_sex
                     """, (serie, seg, ter, qua, qui, sex))
-            registrar_evento(session.get('username'), 'ALTEROU_HORARIOS', '', ip=request.remote_addr)
+                registrar_evento(session.get('username'), 'ALTEROU_HORARIOS', '',
+                                 ip=request.remote_addr, conn=conn)
             flash("Horários salvos!", "success")
             return redirect("/configurar_horarios")
-        
+
         with get_db() as conn:
             rows = conn.execute("SELECT serie, saida_seg, saida_ter, saida_qua, saida_qui, saida_sex FROM horarios_padrao").fetchall()
-        
+
         horarios = {}
         for row in rows:
             horarios[row['serie']] = {
@@ -1047,9 +1068,9 @@ def register_routes(app):
                 'qui': row['saida_qui'] or '',
                 'sex': row['saida_sex'] or ''
             }
-        
+
         return render_template("admin/schedules.html", series=Config.SERIES, horarios=horarios)
-    
+
     # ==================== ARQUIVOS ESTÁTICOS E UPLOADS ====================
     @app.route("/uploads/<path:filename>")
     def uploaded_file(filename):
@@ -1103,7 +1124,7 @@ def register_routes(app):
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Content-Disposition'] = 'inline' if normalized.startswith('photos/') else 'attachment'
         return response
-    
+
     # ==================== ADMIN: RESPONSÁVEIS ====================
 
     @app.route("/admin/responsaveis")
@@ -1123,7 +1144,8 @@ def register_routes(app):
             resp = conn.execute("SELECT nome, email FROM responsaveis WHERE id = %s", (resp_id,)).fetchone()
             if resp:
                 conn.execute("UPDATE responsaveis SET status = 'aprovado' WHERE id = %s", (resp_id,))
-                registrar_evento(session.get('username'), 'APROVOU_RESPONSAVEL', f"id={resp_id}", ip=request.remote_addr)
+                registrar_evento(session.get('username'), 'APROVOU_RESPONSAVEL', f"id={resp_id}",
+                                 ip=request.remote_addr, conn=conn)
                 flash(f"Conta de {resp['nome']} aprovada.", "success")
         return redirect("/admin/responsaveis")
 
@@ -1147,7 +1169,8 @@ def register_routes(app):
                     "WHERE responsavel_id = %s AND status = 'aguardando'",
                     (resp_id,),
                 )
-                registrar_evento(session.get('username'), 'BLOQUEOU_RESPONSAVEL', f"id={resp_id}", ip=request.remote_addr)
+                registrar_evento(session.get('username'), 'BLOQUEOU_RESPONSAVEL', f"id={resp_id}",
+                                 ip=request.remote_addr, conn=conn)
                 flash(f"Conta de {resp['nome']} bloqueada. Solicitações e saídas pendentes foram canceladas.", "success")
         return redirect("/admin/responsaveis")
 
@@ -1233,7 +1256,8 @@ def register_routes(app):
                 sol_id,
             ))
             registrar_evento(session.get('username'), 'APROVOU_SOLICITACAO',
-                             f"solicitacao={sol_id} aluno={sol['aluno_id']}", ip=request.remote_addr)
+                             f"solicitacao={sol_id} aluno={sol['aluno_id']}",
+                             ip=request.remote_addr, conn=conn)
 
         flash(f"Saída de {sol['aluno_nome']} aprovada e registrada.", "success")
         return redirect("/admin/solicitacoes")
@@ -1259,7 +1283,8 @@ def register_routes(app):
                 "UPDATE solicitacoes_saida SET status = 'rejeitado', revisado_por = %s, revisado_em = NOW() WHERE id = %s AND status = 'aguardando'",
                 (session['user_id'], sol_id)
             )
-            registrar_evento(session.get('username'), 'REJEITOU_SOLICITACAO', f"solicitacao={sol_id}", ip=request.remote_addr)
+            registrar_evento(session.get('username'), 'REJEITOU_SOLICITACAO',
+                             f"solicitacao={sol_id}", ip=request.remote_addr, conn=conn)
 
         flash(f"Solicitação rejeitada.", "success")
         return redirect("/admin/solicitacoes")
