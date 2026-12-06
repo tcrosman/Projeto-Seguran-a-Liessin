@@ -6,7 +6,7 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **65 testes passam** (29 originais + 36 novos), sem
+- **Estado dos testes:** **66 testes passam** no CI com PostgreSQL 16, sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
 - **Achados corrigidos:** 17 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,

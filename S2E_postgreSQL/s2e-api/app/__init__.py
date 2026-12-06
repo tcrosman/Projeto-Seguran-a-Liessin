@@ -2,7 +2,7 @@ from flask import Flask, session, render_template, request
 from flask_wtf.csrf import CSRFProtect
 from flask_talisman import Talisman
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import psycopg2
 
@@ -92,9 +92,12 @@ def create_app():
             return
         session.permanent = True
         last_seen = session.get('last_seen')
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         if last_seen:
-            elapsed = now - datetime.fromisoformat(last_seen)
+            previous = datetime.fromisoformat(last_seen)
+            if previous.tzinfo is None:  # compatibilidade com cookies anteriores
+                previous = previous.replace(tzinfo=timezone.utc)
+            elapsed = now - previous
             if elapsed > timedelta(minutes=_SESSION_IDLE_MINUTES):
                 session.clear()
                 return

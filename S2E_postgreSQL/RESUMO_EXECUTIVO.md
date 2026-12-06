@@ -101,7 +101,7 @@ remete ao item correspondente no relatório técnico.
 
 ## 4. Como sabemos que funciona
 
-- Foi criada uma bateria de **65 testes automatizados**, todos passando.
+- Foi criada uma bateria de **66 testes automatizados**, todos passando no CI com PostgreSQL 16.
 - Para **cada** correção, foi comprovado que o teste correspondente **falha no
   código antigo** e **passa com a correção** — ou seja, o teste captura de fato o
   problema que foi resolvido.
