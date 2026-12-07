@@ -349,18 +349,24 @@ limite de conexões do banco.
 - **Por processo e à prova de `fork`:** o pool é criado sob demanda e recriado
   quando o PID muda, porque o gunicorn faz `fork` dos workers e conexões não
   podem ser herdadas entre processos.
-- **Nunca trava nem derruba sob rajada:** se o pool esgota (mais requisições
-  simultâneas que `DB_POOL_SIZE`), abre uma conexão avulsa em vez de falhar —
-  degrada para o comportamento antigo e volta ao pool quando a carga cede.
+- **Teto rígido de conexões:** um semáforo (`BoundedSemaphore`) limita o acesso ao
+  número de conexões do pool, de modo que **nunca** são abertas conexões além de
+  `DB_POOL_SIZE` — protegendo o limite de conexões do PostgreSQL.
+- **Sob saturação, falha controlada:** se não há vaga, a requisição **aguarda até
+  `DB_POOL_TIMEOUT_SECONDS`** por uma conexão; esgotado o tempo, falha de forma
+  controlada (`OperationalError` → página 503) em vez de abrir conexões extras.
 - **Conexão quebrada é descartada**, não reciclada (fechada ou com `rollback`
   falho), evitando propagar uma conexão morta para a próxima requisição.
-- **Ajustável / desligável:** `DB_POOL_SIZE` (padrão `5`) define o máximo;
+- **Ajustável / desligável:** `DB_POOL_SIZE` (padrão `5`) define o máximo de
+  conexões; `DB_POOL_TIMEOUT_SECONDS` (padrão `5`) a espera máxima por uma vaga;
   `DB_POOL_SIZE=0` desliga o pool e volta a abrir uma conexão por chamada.
 
 **Arquivos:** `app/core/database.py`.
-**Teste:** `test_n13_pool_reutiliza_conexao` (com pool, chamadas sequenciais
+**Testes:** `test_n13_pool_reutiliza_conexao` (com pool, chamadas sequenciais
 reaproveitam o mesmo backend — `pg_backend_pid()` igual; com `DB_POOL_SIZE=0`,
-cada chamada abre uma conexão nova).
+cada chamada abre uma conexão nova) e
+`test_pool_saturation_does_not_open_overflow_connection` (saturado, não abre
+conexão extra e falha com `OperationalError`).
 
 ---
 
