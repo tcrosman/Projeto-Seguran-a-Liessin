@@ -781,6 +781,49 @@ class AchadosDbTests(unittest.TestCase):
         # (No código antigo o reset não passava por register_attempt e enviaria.)
         self.assertEqual(enviados, [])
 
+    # ----- F-01: invariantes estruturais garantidas pelo banco -----
+    def _saida_direta(self, aluno_id, horario='12:00', tipo='sozinho', status='pendente',
+                      data='2099-01-01'):
+        with self.get_db() as c:
+            c.execute("""INSERT INTO saidas
+                (aluno,data_saida,horario,motivo,responsavel_escola,tipo_saida,status)
+                VALUES (%s,%s,%s,'x','y',%s,%s)""", (aluno_id, data, horario, tipo, status))
+
+    def test_f01_fk_recusa_saida_com_aluno_inexistente(self):
+        import psycopg2
+        with self.assertRaises(psycopg2.Error):   # FK saidas.aluno -> alunos
+            self._saida_direta(987654321)
+
+    def test_f01_check_recusa_status_de_saida_invalido(self):
+        import psycopg2
+        sid = self.mk_student()
+        with self.assertRaises(psycopg2.Error):   # CHECK ck_saidas_status
+            self._saida_direta(sid, status='estado_invalido')
+
+    def test_f01_check_recusa_role_invalido(self):
+        import psycopg2
+        with self.assertRaises(psycopg2.Error):   # CHECK ck_usuarios_role
+            with self.get_db() as c:
+                c.execute("INSERT INTO usuarios (username,password,role,email) "
+                          "VALUES ('u_f01','h','superusuario','u_f01@x.test')")
+
+    def test_f01_indice_recusa_segunda_saida_pendente_mesmo_aluno_data(self):
+        import psycopg2
+        sid = self.mk_student()
+        self._saida_direta(sid, horario='12:00')          # 1ª pendente: ok
+        with self.assertRaises(psycopg2.Error):            # índice único parcial
+            self._saida_direta(sid, horario='13:00')       # 2ª pendente, mesmo aluno/data
+
+    def test_f01_cascade_exclui_dependencias_do_aluno(self):
+        # FK ON DELETE CASCADE: excluir o aluno remove a saída (sem órfão).
+        sid = self.mk_student()
+        self._saida_direta(sid)
+        with self.get_db() as c:
+            c.execute("DELETE FROM alunos WHERE id=%s", (sid,))
+        with self.get_db() as c:
+            n = c.execute("SELECT COUNT(*) AS n FROM saidas WHERE aluno=%s", (sid,)).fetchone()['n']
+        self.assertEqual(n, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -186,6 +186,21 @@ def _col_exists(conn, table, column):
     return row is not None
 
 
+def _add_constraint(conn, table, name, definition):
+    """F-01: adiciona uma constraint (FK/CHECK) de forma idempotente e segura.
+
+    Usa NOT VALID: a constraint passa a valer para toda escrita NOVA imediatamente,
+    mas o PostgreSQL NÃO varre nem rejeita linhas legadas — então a migração nunca
+    trava a inicialização por causa de dados antigos. Depois do saneamento, a escola
+    pode promover com `ALTER TABLE ... VALIDATE CONSTRAINT <name>`. `table`, `name` e
+    `definition` são literais do código (nunca entrada de usuário)."""
+    exists = conn.execute(
+        "SELECT 1 FROM pg_constraint WHERE conname = %s", (name,)
+    ).fetchone()
+    if not exists:
+        conn.execute(f"ALTER TABLE {table} ADD CONSTRAINT {name} {definition} NOT VALID")
+
+
 def init_db(app):
     """Inicializa o banco de dados e aplica migrações"""
     with app.app_context():
@@ -388,6 +403,51 @@ def migrate_database():
                         "GROUP BY lower(email) HAVING COUNT(*) > 1) d").fetchone()['n'] == 0:
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_responsaveis_email_lower "
                          "ON responsaveis (lower(email))")
+
+        # ---- F-01: invariantes estruturais no banco (defesa em profundidade) ----
+        # O app já garante estes invariantes por lógica/locks; aqui o próprio banco
+        # passa a recusá-los. Entram como NOT VALID (ver _add_constraint): valem para
+        # toda escrita nova sem varrer/rejeitar linhas legadas (não travam o boot).
+
+        # Estados e papéis válidos (colunas enum-like em TEXT).
+        _add_constraint(conn, 'usuarios', 'ck_usuarios_role',
+                        "CHECK (role IN ('admin','basico','vigia'))")
+        _add_constraint(conn, 'saidas', 'ck_saidas_status',
+                        "CHECK (status IN ('pendente','concluida','nao_realizada'))")
+        _add_constraint(conn, 'saidas', 'ck_saidas_tipo',
+                        "CHECK (tipo_saida IS NULL OR tipo_saida IN ('sozinho','acompanhado'))")
+        _add_constraint(conn, 'solicitacoes_saida', 'ck_sol_status',
+                        "CHECK (status IN ('aguardando','aprovado','rejeitado','cancelado','expirada'))")
+        _add_constraint(conn, 'solicitacoes_saida', 'ck_sol_tipo',
+                        "CHECK (tipo_saida IS NULL OR tipo_saida IN ('sozinho','acompanhado'))")
+
+        # FKs → alunos com ON DELETE CASCADE: elimina órfãos e mantém o fluxo de
+        # exclusão de aluno funcionando (ao excluir, leva junto saídas/solicitações/
+        # vínculos/logs daquele aluno, em vez de deixá-los pendurados).
+        _add_constraint(conn, 'saidas', 'fk_saidas_aluno',
+                        "FOREIGN KEY (aluno) REFERENCES alunos(id) ON DELETE CASCADE")
+        _add_constraint(conn, 'solicitacoes_saida', 'fk_sol_aluno',
+                        "FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE")
+        _add_constraint(conn, 'vinculos_pais_alunos', 'fk_vinc_aluno',
+                        "FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE")
+        _add_constraint(conn, 'logs_alunos', 'fk_logs_aluno',
+                        "FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE")
+
+        # FKs → responsaveis (RESTRICT padrão): nada exclui responsáveis (o bloqueio
+        # só muda status), então isto apenas impede vínculo/solicitação órfãos.
+        _add_constraint(conn, 'solicitacoes_saida', 'fk_sol_responsavel',
+                        "FOREIGN KEY (responsavel_id) REFERENCES responsaveis(id)")
+        _add_constraint(conn, 'vinculos_pais_alunos', 'fk_vinc_responsavel',
+                        "FOREIGN KEY (responsavel_id) REFERENCES responsaveis(id)")
+
+        # No máximo UMA saída 'pendente' por aluno/data. O app já serializa por
+        # advisory lock; o índice é a garantia estrutural. Guardado para não travar
+        # caso haja duplicidade legada (que deve ser saneada antes de valer).
+        if conn.execute("SELECT COUNT(*) AS n FROM (SELECT 1 FROM saidas "
+                        "WHERE status='pendente' GROUP BY aluno, data_saida "
+                        "HAVING COUNT(*) > 1) d").fetchone()['n'] == 0:
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_saidas_pendente_aluno_data "
+                         "ON saidas (aluno, data_saida) WHERE status='pendente'")
 
 
 def expirar_saidas_nao_liberadas(conn):

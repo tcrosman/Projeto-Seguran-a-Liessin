@@ -6,7 +6,7 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **69 testes passam** no CI com PostgreSQL 16, sem
+- **Estado dos testes:** **74 testes passam** no CI com PostgreSQL 16, sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
 - **Achados corrigidos:** 17 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
@@ -370,11 +370,11 @@ conexão extra e falha com `OperationalError`).
 
 ---
 
-## Achados de auditoria externa (F-05, F-09, F-10, F-13, F-16)
+## Achados de auditoria externa (F-01, F-05, F-09, F-10, F-13, F-16)
 
 Itens de código apontados por uma auditoria externa (relatório sobre o commit
-`f6322df`). Os demais (F-01 constraints, F-04 banco, e os de infraestrutura/
-decisão institucional) seguem em "O que falta".
+`f6322df`). Os demais (F-04 banco e os de infraestrutura/decisão institucional)
+seguem em "O que falta".
 
 ### F-09 — Script de demonstração criava equipe sem e-mail (não passava no 2FA) *(gravidade: média)*
 
@@ -448,6 +448,44 @@ obsoleta — Flask 2.3.3 — e não era usada por Render nem CI).
 (pip-audit / OSV). Isso não dá para fazer de forma confiável fora do CI.
 
 **Arquivos:** `runtime.txt`, `requirements.txt`, remoção de `../requirements.txt`.
+
+### F-01 — Invariantes estruturais garantidas pelo banco *(gravidade: alta)*
+
+**Problema:** o esquema delegava invariantes críticas ao código das rotas. Sem
+`FOREIGN KEY`, `CHECK` nem índice único parcial, o banco **aceitava** ordens de
+saída órfãs (aluno inexistente), estados/perfis inválidos e duas saídas
+`pendente` para o mesmo aluno/data — bastando um acesso direto, script, migração
+ou código futuro que não usasse os *advisory locks* atuais.
+
+**Correção:** o banco passa a recusar isso estruturalmente (defesa em
+profundidade; o app continua garantindo o mesmo por lógica/locks):
+- **CHECK** de estados/perfis: `usuarios.role`, `saidas.status`,
+  `solicitacoes_saida.status` e `tipo_saida` (saída e solicitação).
+- **FK → alunos** com `ON DELETE CASCADE` (`saidas`, `solicitacoes_saida`,
+  `vinculos_pais_alunos`, `logs_alunos`): elimina órfãos e mantém a exclusão de
+  aluno funcionando (remove junto os dependentes, em vez de deixá-los pendurados).
+- **FK → responsaveis** (RESTRICT): nada exclui responsáveis, então só impede
+  vínculo/solicitação órfãos.
+- **Índice único parcial** `(aluno, data_saida) WHERE status='pendente'`: no
+  máximo uma saída pendente por aluno/data.
+
+**Como foi aplicado com segurança:** FK/CHECK entram como **`NOT VALID`** — valem
+para toda **escrita nova** imediatamente, sem varrer nem rejeitar linhas legadas
+(não travam o boot sobre dados antigos). O índice parcial é criado apenas se não
+houver duplicidade prévia (padrão N16).
+
+**Pendente:** promover as constraints com `VALIDATE CONSTRAINT` após saneamento dos
+dados legados; **FKs → usuarios** (`usuario_autorizou`, `revisado_por`) exigem
+decidir a política ao excluir usuário (`SET NULL` vs restringir) e ficam para um
+passo próprio; migração dos campos de **data/hora de TEXT** para tipos nativos não
+foi feita (alto risco de regressão nas consultas atuais).
+
+**Arquivos:** `app/core/database.py`.
+**Testes:** `test_f01_fk_recusa_saida_com_aluno_inexistente`,
+`test_f01_check_recusa_status_de_saida_invalido`,
+`test_f01_check_recusa_role_invalido`,
+`test_f01_indice_recusa_segunda_saida_pendente_mesmo_aluno_data`,
+`test_f01_cascade_exclui_dependencias_do_aluno`.
 
 ---
 
