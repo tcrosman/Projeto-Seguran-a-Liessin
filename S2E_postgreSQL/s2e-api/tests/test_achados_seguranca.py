@@ -739,6 +739,48 @@ class AchadosDbTests(unittest.TestCase):
             st = c.execute("SELECT status FROM saidas WHERE id=%s", (saida,)).fetchone()['status']
         self.assertEqual(st, 'concluida')
 
+    # ----- F-09: contas de demonstração precisam de e-mail para o 2FA -----
+    def test_f09_contas_demo_recebem_email_distinto_para_2fa(self):
+        import prepare_director_staff as pds
+        emails = [pds.staff_email('diretor@gmail.com', tag) for _, _, tag in pds.ACCOUNTS]
+        # sub-endereçamento: distintos, válidos e entregues na mesma caixa
+        self.assertEqual(emails, ['diretor+basico@gmail.com',
+                                  'diretor+avancado@gmail.com',
+                                  'diretor+seguranca@gmail.com'])
+        self.assertEqual(len(set(emails)), 3)
+        self.assertTrue(all('@' in e and e.split('@')[0] for e in emails))
+        # admin e básico (que exigem 2FA) estão entre as contas criadas
+        papeis = {role for _, role, _ in pds.ACCOUNTS}
+        self.assertTrue({'admin', 'basico'}.issubset(papeis))
+
+    # ----- F-16: edição de aluno recusa série inválida -----
+    def test_f16_editar_aluno_recusa_serie_invalida(self):
+        admin_u = self.mk_admin(); sid = self.mk_student()   # série '1º ano EF'
+        admin = self.login(admin_u)
+        admin.post(f'/editar_aluno/{sid}', data={
+            'csrf_token': self.csrf(admin, f'/editar_aluno/{sid}'),
+            'nome': 'Aluno', 'turma': 'A', 'serie': 'serie-invalida-xyz',
+        })
+        with self.get_db() as c:
+            serie = c.execute("SELECT serie FROM alunos WHERE id=%s", (sid,)).fetchone()['serie']
+        self.assertEqual(serie, '1º ano EF')   # série inválida não é gravada
+
+    # ----- F-10: reset de senha usa o limitador atômico (ver N7) -----
+    def test_f10_reset_equipe_usa_limitador_atomico(self):
+        import app.api.web as web
+        from unittest.mock import patch
+        admin_u = self.mk_admin()
+        email = f'{admin_u}@x.test'
+        enviados = []
+        with patch.object(web, 'register_attempt', return_value=True), \
+             patch('app.core.mailer.enviar_email', side_effect=lambda *a, **k: enviados.append(1) or True):
+            cl = self.app.test_client()
+            tok = self.csrf(cl, '/esqueci_senha')
+            cl.post('/esqueci_senha', data={'csrf_token': tok, 'email': email})
+        # Com o limitador atômico acusando bloqueio, nenhum e-mail de reset sai.
+        # (No código antigo o reset não passava por register_attempt e enviaria.)
+        self.assertEqual(enviados, [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -6,7 +6,7 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **66 testes passam** no CI com PostgreSQL 16, sem
+- **Estado dos testes:** **69 testes passam** no CI com PostgreSQL 16, sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
 - **Achados corrigidos:** 17 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
@@ -361,6 +361,66 @@ limite de conexões do banco.
 **Teste:** `test_n13_pool_reutiliza_conexao` (com pool, chamadas sequenciais
 reaproveitam o mesmo backend — `pg_backend_pid()` igual; com `DB_POOL_SIZE=0`,
 cada chamada abre uma conexão nova).
+
+---
+
+## Achados de auditoria externa (F-09, F-10, F-13, F-16)
+
+Quick wins de código apontados por uma auditoria externa (relatório sobre o commit
+`f6322df`). Os demais itens do relatório são infraestrutura ou decisão
+institucional — já cobertos em "O que falta".
+
+### F-09 — Script de demonstração criava equipe sem e-mail (não passava no 2FA) *(gravidade: média)*
+
+**Problema:** `prepare_director_staff.py` criava as três contas de equipe com
+`email = None`. Como o 2FA do N4 exige e-mail para admin e básico (fail-closed),
+duas das três contas **não conseguiam logar** — regressão exposta pela própria
+correção N4.
+
+**Correção:** cada conta recebe um e-mail fictício distinto por sub-endereçamento
+do endereço do diretor (`diretor+avancado@…`, `diretor+basico@…`): endereços
+distintos (sem recuperação ambígua) e todos entregues na mesma caixa, de modo que
+o código de 2FA chega.
+
+**Arquivos:** `prepare_director_staff.py`.
+**Teste:** `test_f09_contas_demo_recebem_email_distinto_para_2fa`.
+
+### F-10 — Limite do reset de senha não era atômico *(gravidade: média)*
+
+**Problema:** o "esqueci a senha" (equipe e responsáveis) usava `is_limited`
+seguido de `record_failure` — duas transações, com a mesma corrida que o N7 fechou
+no login (uma rajada concorrente passa do limite).
+
+**Correção:** passou a usar `register_attempt` (conta e decide o bloqueio na mesma
+operação atômica, com trava de linha), o mesmo primitivo já validado sob
+concorrência pelo N7.
+
+**Arquivos:** `app/api/web.py`, `app/api/pais.py`.
+**Teste:** `test_f10_reset_equipe_usa_limitador_atomico`.
+
+### F-13 — Código morto inseguro removido *(gravidade: média)*
+
+**Problema:** três módulos não registrados/não importados traziam risco se algum
+dia fossem reativados: `rest_api.py` (login sem 2FA, isenção de CSRF, sem a
+barreira final de liberação), `services/auth.py` (token de reset em texto puro) e
+`services/notifications.py` (webhook para URL arbitrária — SSRF).
+
+**Correção:** os três arquivos foram **removidos**. Nenhuma rota ativa os
+importava (verificado em todo o repositório).
+
+**Arquivos:** removidos `app/api/rest_api.py`, `app/services/auth.py`,
+`app/services/notifications.py`.
+
+### F-16 — Edição de aluno aceitava série inválida *(gravidade: baixa)*
+
+**Problema:** `editar_aluno` fazia `normalizar_serie(serie) or serie`, gravando
+texto arbitrário quando a série não era reconhecida — quebrando agrupamento e
+horários. O cadastro já validava; a edição não.
+
+**Correção:** a edição recusa série fora das oficiais, como o cadastro.
+
+**Arquivos:** `app/api/web.py`.
+**Teste:** `test_f16_editar_aluno_recusa_serie_invalida`.
 
 ---
 

@@ -63,7 +63,13 @@ class PrepareDirectorStaffTests(unittest.TestCase):
         self.assertEqual([row[0] for row in connection.inserted],
                          ['teste_patrick_basico', 'teste_patrick_avancado', 'teste_patrick_seguranca'])
         self.assertEqual([row[2] for row in connection.inserted], ['basico', 'admin', 'vigia'])
-        self.assertEqual([row[3] for row in connection.inserted], [None, None, None])
+        # F-09: cada conta recebe um e-mail fictício distinto (sub-endereçamento),
+        # para que admin e básico consigam receber o código de 2FA.
+        self.assertEqual([row[3] for row in connection.inserted],
+                         ['patrick+basico@example.test',
+                          'patrick+avancado@example.test',
+                          'patrick+seguranca@example.test'])
+        self.assertTrue(all(row[3] and '@' in row[3] for row in connection.inserted))
         displayed = [line.split(': ', 1)[1] for line in output.splitlines()
                      if line.startswith('teste_patrick_') and ': ' in line]
         self.assertEqual(len(displayed), 3)

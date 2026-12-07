@@ -1,7 +1,7 @@
 from flask import render_template, request, redirect, session, flash
 from app.api.middleware import pai_required
 from app.core.database import get_db, expirar_saidas_nao_liberadas
-from app.core.rate_limit import is_limited, record_failure, clear_failures, login_identity, register_attempt
+from app.core.rate_limit import clear_failures, login_identity, register_attempt
 from app.core.tokens import digest_token
 from app.core.validators import validar_agendamento
 from app.core.clock import school_now
@@ -538,9 +538,9 @@ def register_parent_routes(app):
             email = request.form.get("email", "").strip().lower()
             link_para_enviar = None
 
-            if is_limited('parent_reset', email):
+            # F-10: limite atômico (ver N7), evitando a corrida de is_limited + record_failure.
+            if register_attempt('parent_reset', email):
                 return render_template("pais/forgot.html", mensagem="Se este email estiver cadastrado, você receberá um link em breve.")
-            record_failure('parent_reset', email)
 
             with get_db() as conn:
                 resp = conn.execute(

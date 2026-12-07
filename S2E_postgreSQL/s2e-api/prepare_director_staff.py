@@ -2,7 +2,11 @@
 
 Executar no VPS com o e-mail do responsável fictício, após backup e implantação.
 As senhas aleatórias aparecem uma única vez no terminal e nunca são gravadas em arquivo.
-As contas de equipe não têm e-mail, evitando recuperação ambígua pelo único endereço do diretor.
+As contas de equipe recebem e-mails fictícios distintos derivados do endereço do
+diretor por sub-endereçamento (ex.: diretor+avancado@dominio). Isso é necessário
+porque admin e básico exigem 2FA por e-mail (F-09): sem e-mail, não conseguiriam
+logar. O sub-endereçamento mantém os endereços distintos (sem recuperação ambígua)
+e ao mesmo tempo entrega todos os códigos na mesma caixa do diretor.
 """
 
 import argparse
@@ -16,11 +20,21 @@ from werkzeug.security import generate_password_hash
 from app.core.database import get_db
 
 
+# (username, role, rótulo do sub-endereço do e-mail)
 ACCOUNTS = (
-    ('teste_patrick_basico', 'basico'),
-    ('teste_patrick_avancado', 'admin'),
-    ('teste_patrick_seguranca', 'vigia'),
+    ('teste_patrick_basico', 'basico', 'basico'),
+    ('teste_patrick_avancado', 'admin', 'avancado'),
+    ('teste_patrick_seguranca', 'vigia', 'seguranca'),
 )
+
+
+def staff_email(parent_email, tag):
+    """E-mail fictício distinto por sub-endereçamento (local+tag@dominio), para que
+    cada conta de equipe receba o próprio código de 2FA na caixa do diretor."""
+    local, sep, domain = parent_email.partition('@')
+    if not sep:
+        raise SystemExit('E-mail do responsável inválido (sem domínio); nada foi criado.')
+    return f'{local}+{tag}@{domain}'
 
 
 def _password():
@@ -46,15 +60,15 @@ def main():
     if parent_email not in allowed:
         parser.error('O responsável não está autorizado para demonstração remota')
 
-    print('Serão criadas apenas estas contas de equipe, sem e-mail de recuperação:')
-    for username, role in ACCOUNTS:
-        print(f'  {username} ({role})')
+    print('Serão criadas estas contas de equipe (código de 2FA cai na caixa do diretor):')
+    for username, role, tag in ACCOUNTS:
+        print(f'  {username} ({role}) -> {staff_email(parent_email, tag)}')
     print(f'A conta de pai existente {parent_email} não terá a senha alterada.')
     if input('Para confirmar, digite CRIAR TESTE PATRICK: ').strip() != 'CRIAR TESTE PATRICK':
         print('Cancelado sem alterações.')
         return
 
-    passwords = {username: _password() for username, _ in ACCOUNTS}
+    passwords = {username: _password() for username, _, _ in ACCOUNTS}
     with get_db() as conn:
         conn.execute('SELECT pg_advisory_xact_lock(%s)', (746392020,))
         parent = conn.execute('''
@@ -75,21 +89,21 @@ def main():
             for child in children
         ):
             raise SystemExit('A conta de pai não tem somente filhos fictícios; nada foi criado.')
-        usernames = [username for username, _ in ACCOUNTS]
+        usernames = [username for username, _, _ in ACCOUNTS]
         existing = conn.execute('''
             SELECT username FROM usuarios WHERE lower(username) = ANY(%s)
         ''', (usernames,)).fetchall()
         if existing:
             raise SystemExit('Nome de conta já existe; nenhuma conta foi criada ou alterada.')
-        for username, role in ACCOUNTS:
+        for username, role, tag in ACCOUNTS:
             conn.execute('''
                 INSERT INTO usuarios (username, password, role, email)
                 VALUES (%s, %s, %s, %s)
             ''', (username, generate_password_hash(passwords[username], method='pbkdf2:sha256'),
-                  role, None))
+                  role, staff_email(parent_email, tag)))
 
     print('\nContas criadas. Copie as senhas abaixo agora; elas não poderão ser exibidas novamente:')
-    for username, _ in ACCOUNTS:
+    for username, _, _ in ACCOUNTS:
         print(f'{username}: {passwords[username]}')
 
 

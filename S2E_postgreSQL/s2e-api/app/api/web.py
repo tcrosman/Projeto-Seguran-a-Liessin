@@ -1,7 +1,7 @@
 from flask import Flask, render_template, request, redirect, session, flash, send_from_directory
 from app.api.middleware import login_required, admin_required, solicitacao_required, release_required, active_staff_role, active_parent_id
 from app.core.database import get_db, expirar_saidas_nao_liberadas
-from app.core.rate_limit import is_limited, record_failure, clear_failures, login_identity, register_attempt
+from app.core.rate_limit import clear_failures, login_identity, register_attempt
 from app.core.tokens import digest_token
 from app.core.validators import validar_agendamento
 from app.core.clock import school_now
@@ -232,9 +232,10 @@ def register_routes(app):
             email = request.form.get("email", "").strip().lower()
             link_para_enviar = None
 
-            if is_limited('staff_reset', email):
+            # F-10: conta e decide o limite na MESMA operação atômica (como no N7),
+            # em vez de is_limited seguido de record_failure (duas transações, com corrida).
+            if register_attempt('staff_reset', email):
                 return render_template("auth/forgot.html", mensagem="Se este email estiver cadastrado, você receberá um link em breve.")
-            record_failure('staff_reset', email)
 
             # Bloco de DB isolado: gera e persiste o token antes de qualquer envio
             with get_db() as conn:
@@ -373,10 +374,13 @@ def register_routes(app):
                 turma = request.form.get("turma", "").strip()
                 serie = request.form.get("serie", "").strip()
 
+                serie_norm = normalizar_serie(serie)
                 if not nome or not turma or not serie:
                     flash("Preencher nome, turma e série", "error")
+                elif not serie_norm:
+                    # F-16: a edição passa a recusar série fora das oficiais, como o cadastro.
+                    flash("Série não reconhecida. Use uma das séries oficiais.", "error")
                 else:
-                    serie_norm = normalizar_serie(serie) or serie
                     conn.execute("""
                         UPDATE alunos SET
                             nome=%s, turma=%s, serie=%s, saida_seg=%s, saida_ter=%s, saida_qua=%s, saida_qui=%s, saida_sex=%s,
