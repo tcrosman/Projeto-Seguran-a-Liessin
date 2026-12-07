@@ -11,8 +11,8 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path=Path(__file__).resolve().parents[2] / '.env')
 
 
-def _conn_kwargs():
-    url = os.getenv('DATABASE_URL', '')
+def _conn_kwargs(url=None):
+    url = url if url is not None else os.getenv('DATABASE_URL', '')
     if not url:
         raise RuntimeError("DATABASE_URL não configurada no .env")
     p = urlparse(url)
@@ -22,7 +22,7 @@ def _conn_kwargs():
         and p.hostname in {'localhost', '127.0.0.1', '::1'}
     ):
         raise RuntimeError('DATABASE_SSLMODE alternativo permitido somente em teste local')
-    return dict(
+    kwargs = dict(
         host=p.hostname,
         port=p.port or 5432,
         dbname=unquote(p.path.lstrip('/')),
@@ -30,10 +30,39 @@ def _conn_kwargs():
         password=unquote(p.password) if p.password else None,
         sslmode=sslmode,
     )
+    # F-04: com verify-ca/verify-full, o psycopg2 precisa da CA para validar a
+    # identidade do servidor. Sem DATABASE_SSLROOTCERT, `require` apenas cifra.
+    sslrootcert = os.getenv('DATABASE_SSLROOTCERT', '').strip()
+    if sslrootcert:
+        kwargs['sslrootcert'] = sslrootcert
+    return kwargs
+
+
+def _migration_conn_kwargs():
+    """F-04: conexão das migrações (DDL). Usa MIGRATION_DATABASE_URL quando definida
+    — um papel com privilégio de DDL, separado do papel de runtime (privilégio
+    mínimo). Sem ela, cai no DATABASE_URL."""
+    return _conn_kwargs(os.getenv('MIGRATION_DATABASE_URL') or os.getenv('DATABASE_URL', ''))
 
 
 def _get_connection():
     return psycopg2.connect(**_conn_kwargs())
+
+
+@contextmanager
+def get_migration_db():
+    """Conexão dedicada e fora do pool para DDL/migrações, possivelmente com um
+    papel diferente do runtime (ver _migration_conn_kwargs)."""
+    raw = psycopg2.connect(**_migration_conn_kwargs())
+    conn = _PgConn(raw)
+    try:
+        yield conn
+        raw.commit()
+    except Exception:
+        raw.rollback()
+        raise
+    finally:
+        raw.close()
 
 
 # N13: pool de conexões. Antes, cada consulta abria (e fechava) uma conexão nova
@@ -208,8 +237,11 @@ def init_db(app):
 
 
 def migrate_database():
-    """Migrações automáticas — verifica information_schema antes de ALTER TABLE."""
-    with get_db() as conn:
+    """Migrações automáticas — verifica information_schema antes de ALTER TABLE.
+
+    F-04: roda numa conexão de migração dedicada (get_migration_db), para que o DDL
+    possa usar um papel com privilégio separado do runtime."""
+    with get_migration_db() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(746392019)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS alunos (

@@ -113,14 +113,18 @@ def create_app():
         response.headers['Referrer-Policy'] = 'no-referrer'
         return response
 
-    # Migração automática — idempotente (usa CREATE TABLE IF NOT EXISTS)
-    try:
-        from app.core.database import migrate_database
-        from app.core.migrations import run_migrations
-        migrate_database()
-        run_migrations()
-    except Exception as _mig_err:
-        raise RuntimeError("A estrutura do banco não pôde ser verificada; inicialização interrompida.") from _mig_err
+    # Migração automática — idempotente (usa CREATE TABLE IF NOT EXISTS).
+    # F-04: em produção com privilégio mínimo, defina RUN_DB_MIGRATIONS=false e rode
+    # o DDL num passo de deploy com o papel de migração (`python -m app.core.migrate`,
+    # usando MIGRATION_DATABASE_URL). Assim o papel de runtime não precisa de DDL.
+    if os.getenv('RUN_DB_MIGRATIONS', 'true').lower() == 'true':
+        try:
+            from app.core.database import migrate_database
+            from app.core.migrations import run_migrations
+            migrate_database()
+            run_migrations()
+        except Exception as _mig_err:
+            raise RuntimeError("A estrutura do banco não pôde ser verificada; inicialização interrompida.") from _mig_err
 
     # Importar e registrar rotas
     from app.api import web

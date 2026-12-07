@@ -1,9 +1,11 @@
-from app.core.database import get_db
+from app.core.database import get_migration_db
 
 
 def run_migrations():
-    """Aplica todas as migrações necessárias"""
-    with get_db() as conn:
+    """Aplica todas as migrações necessárias.
+
+    F-04: usa a conexão de migração dedicada (papel com DDL separado do runtime)."""
+    with get_migration_db() as conn:
         # Tabela horarios_padrao
         conn.execute("""
             CREATE TABLE IF NOT EXISTS horarios_padrao (

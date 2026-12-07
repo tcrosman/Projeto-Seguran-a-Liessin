@@ -6,7 +6,7 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **74 testes passam** no CI com PostgreSQL 16, sem
+- **Estado dos testes:** **77 testes passam** no CI com PostgreSQL 16, sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
 - **Achados corrigidos:** 17 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
@@ -370,11 +370,11 @@ conexão extra e falha com `OperationalError`).
 
 ---
 
-## Achados de auditoria externa (F-01, F-05, F-09, F-10, F-13, F-16)
+## Achados de auditoria externa (F-01, F-04, F-05, F-09, F-10, F-13, F-16)
 
 Itens de código apontados por uma auditoria externa (relatório sobre o commit
-`f6322df`). Os demais (F-04 banco e os de infraestrutura/decisão institucional)
-seguem em "O que falta".
+`f6322df`). Os demais (infraestrutura e decisão institucional) seguem em
+"O que falta".
 
 ### F-09 — Script de demonstração criava equipe sem e-mail (não passava no 2FA) *(gravidade: média)*
 
@@ -486,6 +486,32 @@ foi feita (alto risco de regressão nas consultas atuais).
 `test_f01_check_recusa_role_invalido`,
 `test_f01_indice_recusa_segunda_saida_pendente_mesmo_aluno_data`,
 `test_f01_cascade_exclui_dependencias_do_aluno`.
+
+### F-04 — Transporte (CA) e separação migrator/runtime *(gravidade: alta)*
+
+**Problema:** (a) `DATABASE_SSLMODE` padrão `require` cifra, mas sem CA não valida
+a identidade do servidor — e o código não aceitava a CA; (b) o app roda **DDL no
+startup**, então o papel de runtime precisava de privilégio de criar/alterar
+tabelas, incompatível com privilégio mínimo e com a auditoria append-only.
+
+**Correção (feito agora, em código):**
+- **CA / verify-full:** `DATABASE_SSLROOTCERT` passa a ser repassado ao psycopg2.
+  Com ele + `DATABASE_SSLMODE=verify-full`, a identidade do servidor é validada.
+- **Migrator separado do runtime:** as migrações usam uma conexão dedicada
+  (`get_migration_db`), que usa `MIGRATION_DATABASE_URL` quando definida (papel com
+  DDL), senão `DATABASE_URL`. O boot só roda DDL quando `RUN_DB_MIGRATIONS` é
+  verdadeiro (padrão). Em produção com privilégio mínimo, defina
+  `RUN_DB_MIGRATIONS=false` e rode o passo de deploy `python -m app.core.migrate`
+  com o papel de migração.
+
+**Pendente (deploy, lido pela TI):** criar de fato o papel de migração e o de
+runtime (sem DDL), aplicar os grants mínimos, fornecer a CA e exigir `verify-full`.
+
+**Arquivos:** `app/core/database.py`, `app/core/migrations.py`, `app/__init__.py`,
+novo `app/core/migrate.py`.
+**Testes:** `test_f04_sslrootcert_incluido_quando_configurado`,
+`test_f04_migracao_usa_url_separada_quando_definida`,
+`test_f04_boot_pula_ddl_quando_desligado`.
 
 ---
 

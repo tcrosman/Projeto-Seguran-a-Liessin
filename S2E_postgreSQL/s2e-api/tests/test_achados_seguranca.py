@@ -824,6 +824,59 @@ class AchadosDbTests(unittest.TestCase):
             n = c.execute("SELECT COUNT(*) AS n FROM saidas WHERE aluno=%s", (sid,)).fetchone()['n']
         self.assertEqual(n, 0)
 
+    # ----- F-04: transporte (CA) e separação migrator/runtime -----
+    def test_f04_sslrootcert_incluido_quando_configurado(self):
+        import app.core.database as db
+        prev = os.environ.get('DATABASE_SSLROOTCERT')
+        try:
+            os.environ['DATABASE_SSLROOTCERT'] = '/etc/ssl/certs/ca.pem'
+            self.assertEqual(db._conn_kwargs().get('sslrootcert'), '/etc/ssl/certs/ca.pem')
+            os.environ.pop('DATABASE_SSLROOTCERT', None)
+            self.assertNotIn('sslrootcert', db._conn_kwargs())   # sem CA, não força
+        finally:
+            if prev is None:
+                os.environ.pop('DATABASE_SSLROOTCERT', None)
+            else:
+                os.environ['DATABASE_SSLROOTCERT'] = prev
+
+    def test_f04_migracao_usa_url_separada_quando_definida(self):
+        import app.core.database as db
+        prev = os.environ.get('MIGRATION_DATABASE_URL')
+        try:
+            os.environ['MIGRATION_DATABASE_URL'] = 'postgresql://migrador@127.0.0.1:55432/outro_db'
+            self.assertEqual(db._migration_conn_kwargs()['dbname'], 'outro_db')
+            self.assertEqual(db._migration_conn_kwargs()['user'], 'migrador')
+            os.environ.pop('MIGRATION_DATABASE_URL', None)
+            # Sem MIGRATION_DATABASE_URL, cai no DATABASE_URL (mesmo banco do runtime).
+            self.assertEqual(db._migration_conn_kwargs()['dbname'], 'secureedu_test')
+        finally:
+            if prev is None:
+                os.environ.pop('MIGRATION_DATABASE_URL', None)
+            else:
+                os.environ['MIGRATION_DATABASE_URL'] = prev
+
+    def test_f04_boot_pula_ddl_quando_desligado(self):
+        import app.core.database as db
+        import app.core.migrations as mig
+        from unittest.mock import patch
+        from app import create_app
+        prev = os.environ.get('RUN_DB_MIGRATIONS')
+        try:
+            with patch.object(db, 'migrate_database') as m_mig, \
+                    patch.object(mig, 'run_migrations') as m_run:
+                os.environ['RUN_DB_MIGRATIONS'] = 'false'
+                create_app()                      # runtime sem privilégio de DDL
+                m_mig.assert_not_called()
+                m_run.assert_not_called()
+                os.environ['RUN_DB_MIGRATIONS'] = 'true'
+                create_app()                      # padrão: roda no boot
+                self.assertTrue(m_mig.called and m_run.called)
+        finally:
+            if prev is None:
+                os.environ.pop('RUN_DB_MIGRATIONS', None)
+            else:
+                os.environ['RUN_DB_MIGRATIONS'] = prev
+
 
 if __name__ == '__main__':
     unittest.main()
