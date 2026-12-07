@@ -370,11 +370,11 @@ conexão extra e falha com `OperationalError`).
 
 ---
 
-## Achados de auditoria externa (F-09, F-10, F-13, F-16)
+## Achados de auditoria externa (F-05, F-09, F-10, F-13, F-16)
 
-Quick wins de código apontados por uma auditoria externa (relatório sobre o commit
-`f6322df`). Os demais itens do relatório são infraestrutura ou decisão
-institucional — já cobertos em "O que falta".
+Itens de código apontados por uma auditoria externa (relatório sobre o commit
+`f6322df`). Os demais (F-01 constraints, F-04 banco, e os de infraestrutura/
+decisão institucional) seguem em "O que falta".
 
 ### F-09 — Script de demonstração criava equipe sem e-mail (não passava no 2FA) *(gravidade: média)*
 
@@ -427,6 +427,27 @@ horários. O cadastro já validava; a edição não.
 
 **Arquivos:** `app/api/web.py`.
 **Teste:** `test_f16_editar_aluno_recusa_serie_invalida`.
+
+### F-05 — Runtime fora de suporte e build não reproduzível *(gravidade: alta)*
+
+**Problema:** `runtime.txt` fixava **Python 3.9.18** (fim de suporte em out/2025); o
+`requirements.txt` usava apenas limites mínimos (`>=`), sem versões travadas; e
+havia **duas listas** de dependências divergentes no repositório (a da raiz estava
+obsoleta — Flask 2.3.3 — e não era usada por Render nem CI).
+
+**Correção (feito agora):**
+- `runtime.txt` → **Python 3.12** (versão suportada; alinhada ao Python do CI).
+- `requirements.txt` com **versões exatas (`==`)** das dependências diretas e dos
+  transitivos sensíveis à segurança (Werkzeug, Jinja2, MarkupSafe, itsdangerous,
+  WTForms) e de TLS (certifi, urllib3) — o conjunto validado pelos 69 testes.
+- **Unificação:** removido o `requirements.txt` obsoleto da raiz; fonte única em
+  `s2e-api/requirements.txt` (a que Render e CI usam).
+
+**Pendente (CI, exige rede + ferramentas):** lock transitivo **completo com hashes**
+(`pip-compile --generate-hashes`), geração de **SBOM** e **varredura de CVE**
+(pip-audit / OSV). Isso não dá para fazer de forma confiável fora do CI.
+
+**Arquivos:** `runtime.txt`, `requirements.txt`, remoção de `../requirements.txt`.
 
 ---
 
