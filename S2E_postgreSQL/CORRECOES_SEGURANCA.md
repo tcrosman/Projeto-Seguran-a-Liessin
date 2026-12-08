@@ -517,38 +517,53 @@ novo `app/core/migrate.py`.
 
 ## O que falta
 
-### Correções de código
+> **As correções de código que dá para fazer com segurança foram feitas**: N1–N17,
+> ProxyFix (item J) e os achados de auditoria F-01, F-04, F-05, F-09, F-10, F-13 e
+> F-16. O que resta é **configuração de implantação**, **decisão institucional** ou
+> **resíduos de código deixados de fora por risco/decisão** (abaixo).
 
-> **Todas as correções de código foram feitas** (N1, N2, N4, N5, N6, N7, N8, N9,
-> N10, N11, N12, N13, N14, N15, N16, N17 — 17/18). Para N11 e N12 foi aplicado o
-> padrão mais restritivo; a escola pode afrouxar depois, num único ponto do
-> código. O que resta depende de infraestrutura/plataforma ou de decisão da
-> escola (abaixo).
+### a) Resíduos de código (exigem decisão ou têm risco de regressão)
 
-### Depende de infraestrutura (itens I/J do plano)
+- **FKs → `usuarios`** (`saidas.usuario_autorizou`, `solicitacoes_saida.revisado_por`):
+  não foram adicionadas no F-01 porque interagem com o fluxo `deletar_usuario` e
+  exigem decidir a política `ON DELETE` (`SET NULL` preservando o histórico vs
+  restringir a exclusão). Passo próprio, contido.
+- **Migração de datas/horários `TEXT` → tipos nativos** (`date`/`time`) (F-01): alto
+  risco de regressão — hoje as consultas comparam strings e usam `strftime`. Exige
+  reescrever queries com cuidado e teste dedicado.
+- **`VALIDATE CONSTRAINT`** das FK/CHECK do F-01: hoje entram como `NOT VALID`
+  (valem para escrita nova). Após sanear dados legados, promover para validar o
+  histórico também.
+- **N11/N12:** foi aplicado o padrão mais restritivo; a escola pode afrouxar depois,
+  num único ponto do código, se decidir por isso.
 
-| Achado | O que é | Dependência |
-| --- | --- | --- |
-| **N3** | No modo `sql`, o banco escolar é consultado a cada requisição do pai (inclusive cada foto) | Cache/janela de reconfirmação; só pesa quando o modo `sql` for ativado. |
+### b) Configuração de implantação (TI — o código já suporta)
 
-> Já feitos em código, faltando só o ajuste de implantação: o **ProxyFix (item J)**
-> — definir `TRUST_PROXY_HOPS` conforme a topologia do proxy — e o **pool do N13**
-> — ajustar `DB_POOL_SIZE` à carga e ao limite de conexões do PostgreSQL (e, se um
-> dia houver muitos workers, considerar um PgBouncer à frente).
+- **F-04 (banco):** criar de fato os papéis **migração** (com DDL) e **runtime**
+  (sem DDL, grants mínimos); fornecer a **CA** (`DATABASE_SSLROOTCERT`) e exigir
+  `DATABASE_SSLMODE=verify-full`; em produção, `RUN_DB_MIGRATIONS=false` + passo de
+  deploy `python -m app.core.migrate`.
+- **F-05 (cadeia de suprimentos):** no CI, gerar o **lock transitivo com hashes**
+  (`pip-compile --generate-hashes`), **SBOM** e **varredura de CVE** (pip-audit/OSV).
+- **F-02 (continuidade):** backup automatizado e **restauração testada** de banco +
+  arquivos; definir RPO/RTO.
+- **F-14 / VPS:** Nginx/systemd/firewall/TLS/monitoramento conferidos (ver o guia de
+  implantação). **N7/ProxyFix:** definir `TRUST_PROXY_HOPS` para o limite por IP real
+  valer. **N13:** ajustar `DB_POOL_SIZE`/`DB_POOL_TIMEOUT_SECONDS` à carga e ao limite
+  de conexões do PostgreSQL. **N8:** grants de `auditoria` só `INSERT`/`SELECT` e
+  rotação/externalização dos logs em arquivo.
+- **N3:** só passa a exigir ação **se** a escola ativar o modo `sql` do diretório
+  escolar (cache/janela de reconfirmação). Hoje inativo.
 
-### Complementos de infraestrutura dos itens já corrigidos
+### c) Decisão institucional (não é bug de código)
 
-- **N8:** garantir no banco que o usuário da aplicação tenha só `INSERT`/`SELECT` em
-  `auditoria`; rotação e externalização dos logs em arquivo.
-- **N7:** o limite por IP real passa a valer com `TRUST_PROXY_HOPS` definido em
-  produção (ProxyFix já implementado).
-
-### Decisão da escola (não é bug de código)
-
+- **F-08 (LGPD):** controlador/DPO/jurídico definem finalidade, base legal, prazos e
+  papéis; então implementar retenção, exclusão, exportação e resposta a incidentes
+  (banco, arquivos, logs e backups).
 - **N18:** regras de segurança física da saída — série mínima para sair "sozinho"
   (hoje aceito até para o Berçário), documento do acompanhante conferido na portaria,
-  e janela de tolerância de horário (hoje a liberação é aceita a qualquer hora do dia).
-  O código aplica as regras depois que a escola as definir.
+  e janela de tolerância de horário. O código aplica as regras depois que a escola as
+  definir.
 
 ---
 
