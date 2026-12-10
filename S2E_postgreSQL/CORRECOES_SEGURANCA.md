@@ -6,7 +6,7 @@ nada aqui foi implantado em produção.**
 
 - **Onde foi testado:** instância local do próprio sistema, com PostgreSQL 16
   descartável. Nenhum teste tocou o site de produção (`portalsecureedu.com`).
-- **Estado dos testes:** **77 testes passam** no CI com PostgreSQL 16, sem
+- **Estado dos testes:** **78 testes passam** no CI com PostgreSQL 16, sem
   regressões. Para cada achado corrigido, foi verificado que o teste novo
   **falha no código original** e passa após a correção.
 - **Achados corrigidos:** 17 de 18 (N1, N2, **N4 completo**, N5, N6, N7, N8, N9,
@@ -466,6 +466,10 @@ profundidade; o app continua garantindo o mesmo por lógica/locks):
   aluno funcionando (remove junto os dependentes, em vez de deixá-los pendurados).
 - **FK → responsaveis** (RESTRICT): nada exclui responsáveis, então só impede
   vínculo/solicitação órfãos.
+- **FK → usuarios** com `ON DELETE SET NULL` (`saidas.usuario_autorizou`,
+  `solicitacoes_saida.revisado_por`): ao excluir um usuário, a saída/solicitação é
+  preservada e a referência a "quem autorizou/revisou" vira NULL (sem órfão, sem
+  travar o `deletar_usuario`).
 - **Índice único parcial** `(aluno, data_saida) WHERE status='pendente'`: no
   máximo uma saída pendente por aluno/data.
 
@@ -475,10 +479,10 @@ para toda **escrita nova** imediatamente, sem varrer nem rejeitar linhas legadas
 houver duplicidade prévia (padrão N16).
 
 **Pendente:** promover as constraints com `VALIDATE CONSTRAINT` após saneamento dos
-dados legados; **FKs → usuarios** (`usuario_autorizou`, `revisado_por`) exigem
-decidir a política ao excluir usuário (`SET NULL` vs restringir) e ficam para um
-passo próprio; migração dos campos de **data/hora de TEXT** para tipos nativos não
-foi feita (alto risco de regressão nas consultas atuais).
+dados legados; a FK de `logs_alunos.usuario_id` ficou de fora (coluna `NOT NULL` —
+exige decidir se o registro de auditoria aceita autor nulo); e a migração dos
+campos de **data/hora de TEXT** para tipos nativos não foi feita (alto risco de
+regressão nas consultas atuais).
 
 **Arquivos:** `app/core/database.py`.
 **Testes:** `test_f01_fk_recusa_saida_com_aluno_inexistente`,
@@ -524,10 +528,11 @@ novo `app/core/migrate.py`.
 
 ### a) Resíduos de código (exigem decisão ou têm risco de regressão)
 
-- **FKs → `usuarios`** (`saidas.usuario_autorizou`, `solicitacoes_saida.revisado_por`):
-  não foram adicionadas no F-01 porque interagem com o fluxo `deletar_usuario` e
-  exigem decidir a política `ON DELETE` (`SET NULL` preservando o histórico vs
-  restringir a exclusão). Passo próprio, contido.
+- **FK de `logs_alunos.usuario_id` → `usuarios`:** ficou de fora porque a coluna é
+  `NOT NULL` (não aceita `SET NULL`) — exige decidir se o registro de auditoria deve
+  passar a aceitar autor nulo ao excluir o usuário. (As demais FKs → `usuarios`,
+  `saidas.usuario_autorizou` e `solicitacoes_saida.revisado_por`, já foram feitas com
+  `ON DELETE SET NULL`.)
 - **Migração de datas/horários `TEXT` → tipos nativos** (`date`/`time`) (F-01): alto
   risco de regressão — hoje as consultas comparam strings e usam `strftime`. Exige
   reescrever queries com cuidado e teste dedicado.

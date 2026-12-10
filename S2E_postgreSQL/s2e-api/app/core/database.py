@@ -472,6 +472,17 @@ def migrate_database():
         _add_constraint(conn, 'vinculos_pais_alunos', 'fk_vinc_responsavel',
                         "FOREIGN KEY (responsavel_id) REFERENCES responsaveis(id)")
 
+        # FKs → usuarios com ON DELETE SET NULL: colunas que apenas registram "quem
+        # autorizou/revisou" (ambas nulas-aceitas). Ao excluir um usuário, a saída/
+        # solicitação é preservada e a referência ao autor vira NULL — sem órfão
+        # apontando para um id inexistente e sem travar o deletar_usuario.
+        # (logs_alunos.usuario_id é NOT NULL e fica de fora até decidir se o registro
+        # de auditoria deve aceitar autor nulo.)
+        _add_constraint(conn, 'saidas', 'fk_saidas_autorizou',
+                        "FOREIGN KEY (usuario_autorizou) REFERENCES usuarios(id) ON DELETE SET NULL")
+        _add_constraint(conn, 'solicitacoes_saida', 'fk_sol_revisor',
+                        "FOREIGN KEY (revisado_por) REFERENCES usuarios(id) ON DELETE SET NULL")
+
         # No máximo UMA saída 'pendente' por aluno/data. O app já serializa por
         # advisory lock; o índice é a garantia estrutural. Guardado para não travar
         # caso haja duplicidade legada (que deve ser saneada antes de valer).

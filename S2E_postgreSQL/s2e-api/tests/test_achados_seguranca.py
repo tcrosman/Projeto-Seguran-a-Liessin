@@ -824,6 +824,24 @@ class AchadosDbTests(unittest.TestCase):
             n = c.execute("SELECT COUNT(*) AS n FROM saidas WHERE aluno=%s", (sid,)).fetchone()['n']
         self.assertEqual(n, 0)
 
+    def test_f01_set_null_preserva_saida_ao_excluir_usuario(self):
+        # FK usuario_autorizou -> usuarios ON DELETE SET NULL: excluir o usuário
+        # preserva a saída e anula a referência ao autor (sem órfão apontando para id
+        # inexistente), sem travar o deletar_usuario.
+        admin_u = self.mk_admin()
+        sid = self.mk_student()
+        with self.get_db() as c:
+            uid = c.execute("SELECT id FROM usuarios WHERE username=%s", (admin_u,)).fetchone()['id']
+            c.execute("""INSERT INTO saidas
+                (aluno,data_saida,horario,motivo,responsavel_escola,tipo_saida,status,usuario_autorizou)
+                VALUES (%s,'2099-02-02','12:00','x','y','sozinho','concluida',%s)""", (sid, uid))
+        with self.get_db() as c:
+            c.execute("DELETE FROM usuarios WHERE id=%s", (uid,))
+        with self.get_db() as c:
+            row = c.execute("SELECT usuario_autorizou FROM saidas WHERE aluno=%s", (sid,)).fetchone()
+        self.assertIsNotNone(row)                       # saída preservada
+        self.assertIsNone(row['usuario_autorizou'])     # referência ao autor anulada
+
     # ----- F-04: transporte (CA) e separação migrator/runtime -----
     def test_f04_sslrootcert_incluido_quando_configurado(self):
         import app.core.database as db
